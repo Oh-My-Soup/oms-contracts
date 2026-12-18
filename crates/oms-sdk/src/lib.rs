@@ -1,0 +1,18 @@
+//! `oms-sdk` — Async Rust slot traits (`Provider`, `MemorySystem`, `Tool`, `SessionStore`,
+//! `Middleware`, `HostCapProxy`, `HttpCredentialBroker`, `TrustedApprovalChannel`) and
+//! ready-to-use `RpcToolServer` / `RpcToolClient` adapters (RFC-0001 §4.1–§4.4).
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod rpc_tool;
+pub mod traits;
+
+pub use error::SdkError;
+pub use rpc_tool::{default_handshake_info, RpcToolClient, RpcToolServer, ToolInvocationStream, ToolStreamEvent};
+pub use traits::{
+    CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, HttpCredentialBroker, MemorySystem, Middleware,
+    NoopProgressSink, ProgressReporter, ProgressSink, Provider, SessionStore, Tool,
+    ToolExecutionContext, TrajectoryObserver, TrustedApprovalChannel,
+};

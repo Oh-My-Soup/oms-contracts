@@ -1,0 +1,283 @@
+syntax = "proto3";
+
+package oms.rpc.v1;
+
+// ============================================================================
+// Security-Sensitive Enums (RFC-0001 §4.1, §4.2)
+// Every security-sensitive enum defines UNSPECIFIED = 0 and MUST decode
+// fail-closed (`WireError::UnknownSecurityEnum`) when 0 or an unknown integer
+// value is observed on the wire.
+// ============================================================================
+
+enum WireTrustClass {
+  WIRE_TRUST_CLASS_UNSPECIFIED = 0;
+  WIRE_TRUST_CLASS_TRUSTED_STATIC = 1;
+  WIRE_TRUST_CLASS_CONFINED_NATIVE = 2;
+  WIRE_TRUST_CLASS_CONFINED_COMPONENT = 3;
+  WIRE_TRUST_CLASS_PRIVILEGED_SERVICE = 4;
+}
+
+enum WireSchedulingClass {
+  WIRE_SCHEDULING_CLASS_UNSPECIFIED = 0;
+  WIRE_SCHEDULING_CLASS_READ = 1;
+  WIRE_SCHEDULING_CLASS_WRITE = 2;
+  WIRE_SCHEDULING_CLASS_EXEC = 3;
+}
+
+enum WireApprovalSeverity {
+  WIRE_APPROVAL_SEVERITY_UNSPECIFIED = 0;
+  WIRE_APPROVAL_SEVERITY_LOW = 1;
+  WIRE_APPROVAL_SEVERITY_MEDIUM = 2;
+  WIRE_APPROVAL_SEVERITY_HIGH = 3;
+  WIRE_APPROVAL_SEVERITY_CRITICAL = 4;
+}
+
+enum WireSpeculationClass {
+  WIRE_SPECULATION_CLASS_UNSPECIFIED = 0;
+  WIRE_SPECULATION_CLASS_NONE = 1;
+  WIRE_SPECULATION_CLASS_PURE = 2;
+  WIRE_SPECULATION_CLASS_SNAPSHOT_READ = 3;
+  WIRE_SPECULATION_CLASS_ISOLATED = 4;
+  WIRE_SPECULATION_CLASS_EFFECTFUL = 5;
+}
+
+enum WireMountMode {
+  WIRE_MOUNT_MODE_UNSPECIFIED = 0;
+  WIRE_MOUNT_MODE_TOP_LEVEL = 1;
+  WIRE_MOUNT_MODE_LAZY_XDEV = 2;
+}
+
+enum WireFaultCode {
+  WIRE_FAULT_CODE_UNSPECIFIED = 0;
+  WIRE_FAULT_CODE_PROTOCOL_VIOLATION = 1;
+  WIRE_FAULT_CODE_FRAME_TOO_LARGE = 2;
+  WIRE_FAULT_CODE_FLOW_CONTROL_VIOLATION = 3;
+  WIRE_FAULT_CODE_CONCURRENCY_LIMIT_EXCEEDED = 4;
+  WIRE_FAULT_CODE_CALLBACK_DEPTH_EXCEEDED = 5;
+  WIRE_FAULT_CODE_EPOCH_MISMATCH = 6;
+  WIRE_FAULT_CODE_UNAUTHORIZED_REQUEST_ID = 7;
+  WIRE_FAULT_CODE_UNKNOWN_SECURITY_ENUM = 8;
+  WIRE_FAULT_CODE_OVERLOAD = 9;
+  WIRE_FAULT_CODE_DEADLINE_EXCEEDED = 10;
+  WIRE_FAULT_CODE_INTERNAL_ERROR = 11;
+  WIRE_FAULT_CODE_CAPABILITY_DENIED = 12;
+  WIRE_FAULT_CODE_INVALID_ARGUMENT = 13;
+  WIRE_FAULT_CODE_NOT_FOUND = 14;
+}
+
+enum WireHostOpKind {
+  WIRE_HOST_OP_KIND_UNSPECIFIED = 0;
+  WIRE_HOST_OP_KIND_FS_READ = 1;
+  WIRE_HOST_OP_KIND_FS_LIST = 2;
+}
+
+enum WireNonExecutionProof {
+  WIRE_NON_EXECUTION_PROOF_UNSPECIFIED = 0;
+  // Cancel acknowledged WITHOUT verifiable proof that external execution never started.
+  // Host MUST treat as OutcomeUnknown (RFC-0001 §2.2 / §4.2, B1).
+  WIRE_NON_EXECUTION_PROOF_NONE = 1;
+  // Authoritative proof that execution never started prior to dispatch/IO.
+  WIRE_NON_EXECUTION_PROOF_PRE_DISPATCH_REJECTED = 2;
+}
+
+// ============================================================================
+// Multiplexed Wire Envelope (RFC-0001 §4.2)
+// Framed on the wire as `uint32_be frame_length` followed by Protobuf bytes.
+// ============================================================================
+
+message Envelope {
+  uint64 connection_epoch = 1;
+  uint64 request_id = 2;
+  uint64 parent_request_id = 3;
+  uint64 stream_id = 4;
+  uint64 sequence = 5;
+  oneof body {
+    Hello hello = 10;
+    Open open = 11;
+    Data data = 12;
+    WindowUpdate window_update = 13;
+    Finish finish = 14;
+    Cancel cancel = 15;
+    CancelAck cancel_ack = 16;
+    HostCall host_call = 17;
+    HostReply host_reply = 18;
+    Fault fault = 19;
+  }
+}
+
+message HandshakeInfo {
+  uint32 wire_protocol_version = 1;
+  string rpc_protocol_semver = 2;
+  string module_id = 3;
+  string module_version = 4;
+  WireTrustClass trust_class = 5;
+  repeated string supported_slots = 6;
+  uint32 max_frame_bytes = 7;
+  uint32 initial_window_bytes = 8;
+  uint32 max_concurrent_invocations = 9;
+  uint32 max_concurrent_callbacks = 10;
+  uint32 max_callback_depth = 11;
+}
+
+message Hello {
+  HandshakeInfo info = 1;
+}
+
+message Open {
+  string method = 1;
+  uint32 initial_window_bytes = 2;
+  oneof payload {
+    ToolList tool_list = 10;
+    ToolInvoke tool_invoke = 11;
+    bytes raw_payload = 12;
+  }
+}
+
+message Data {
+  oneof payload {
+    ToolProgress tool_progress = 10;
+    bytes chunk = 11;
+  }
+}
+
+message WindowUpdate {
+  uint32 credit_bytes = 1;
+}
+
+message Finish {
+  oneof payload {
+    ToolListResponse tool_list = 10;
+    ToolResult tool_result = 11;
+    bytes raw_payload = 12;
+  }
+}
+
+message Cancel {
+  string reason = 1;
+}
+
+message CancelAck {
+  WireNonExecutionProof non_execution_proof = 1;
+  string detail = 2;
+}
+
+message HostCall {
+  WireHostOpKind op_kind = 1;
+  uint32 callback_depth = 2;
+  oneof payload {
+    HostFsReadRequest fs_read = 10;
+    HostFsListRequest fs_list = 11;
+  }
+}
+
+message HostCallError {
+  WireFaultCode code = 1;
+  string message = 2;
+}
+
+message HostReply {
+  oneof result {
+    HostFsReadResponse fs_read = 10;
+    HostFsListResponse fs_list = 11;
+    HostCallError error = 12;
+  }
+}
+
+message Fault {
+  WireFaultCode code = 1;
+  string message = 2;
+  bool fatal = 3;
+}
+
+// ============================================================================
+// Tool Slot Payloads
+// ============================================================================
+
+message ToolList {}
+
+message WireToolDescriptor {
+  string tool_id = 1;
+  string description = 2;
+  string input_schema_json = 3;
+  WireSchedulingClass scheduling_class = 4;
+  WireApprovalSeverity approval_severity = 5;
+  WireSpeculationClass speculation_class = 6;
+  WireMountMode mount_mode = 7;
+  string required_capabilities_json = 8;
+  string conflict_footprint_json = 9;
+}
+
+message ToolListResponse {
+  repeated WireToolDescriptor tools = 1;
+}
+
+message ToolInvoke {
+  uint64 logical_call_id = 1;
+  string tool_id = 2;
+  string arguments_json = 3;
+  uint64 session_id = 4;
+  uint64 branch_id = 5;
+  uint64 turn_id = 6;
+  uint64 lease_epoch = 7;
+  uint64 policy_epoch = 8;
+  uint64 capability_epoch = 9;
+  string granted_capabilities_json = 10;
+  string binding_json = 11;
+}
+
+message ToolProgress {
+  uint64 logical_call_id = 1;
+  string message = 2;
+  uint64 bytes_processed = 3;
+  uint64 total_bytes = 4;
+  bytes chunk = 5;
+}
+
+message ToolResult {
+  uint64 logical_call_id = 1;
+  bool is_error = 2;
+  string content_blocks_json = 3;
+  string details_json = 4;
+  string artifacts_json = 5;
+}
+
+// ============================================================================
+// Host Capability Broker Callback Payloads (`HostCall` / `HostReply`)
+// Uses opaque `root_handle` + validated `relative_path`, never raw OS paths!
+// ============================================================================
+
+message HostFsReadRequest {
+  string root_handle = 1;
+  string relative_path = 2;
+  uint64 offset = 3;
+  uint32 max_bytes = 4;
+  uint64 lease_epoch = 5;
+  uint64 policy_epoch = 6;
+  uint64 capability_epoch = 7;
+}
+
+message HostFsReadResponse {
+  bytes content = 1;
+  bool eof = 2;
+  uint64 total_size = 3;
+}
+
+message HostFsListRequest {
+  string root_handle = 1;
+  string relative_path = 2;
+  uint32 max_entries = 3;
+  uint64 lease_epoch = 4;
+  uint64 policy_epoch = 5;
+  uint64 capability_epoch = 6;
+}
+
+message HostFsDirEntry {
+  string name = 1;
+  bool is_dir = 2;
+  uint64 byte_size = 3;
+}
+
+message HostFsListResponse {
+  repeated HostFsDirEntry entries = 1;
+  bool truncated = 2;
+}

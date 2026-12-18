@@ -1,0 +1,1971 @@
+//! RFC-0001 v5 Conformance Test Suite for `oms-contracts`, `oms-wire`, and `oms-sdk`.
+//!
+//! Proves:
+//! 1. Length-prefixed Protobuf framing roundtrip, oversized frame rejection BEFORE
+//!    allocation, and fail-closed rejection of `UNSPECIFIED = 0` / unknown security enums.
+//! 2. Scenario 9: Mid-invocation `HostCall` callbacks (`fs_read` / `fs_list`) over the
+//!    same full-duplex connection — zero deadlock, concurrent multi-invocation safety,
+//!    and capability/epoch denial enforcement.
+//! 3. Scenario 8: Progress `Data` flooding — strictly bounded host memory, deterministic
+//!    overload `Fault`/teardown on credit violation, and priority cancellation responsiveness.
+//! 4. R17 Stalled Peer: Silent hang (invocation deadline), write stall (write deadline),
+//!    and ignored cancel (cancel deadline) trigger immediate local teardown and synthesize
+//!    EXACTLY ONE local terminal outcome per open stream without peer cooperation.
+//! 5. Connection Epoch Rejection, Request ID Parity, Sequence Ordering, & Single Terminal Frame.
+//! 6. Domain Contract Invariants (`oms-contracts`).
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use oms_contracts::{
+    ApprovalSeverity, ArtifactDigest, AuthorizationBinding, BlobRef, BranchId, CapabilityEpoch,
+    CapabilitySpec, ConnectionEpoch, ContentBlock, ContentDigest, ContractError, ContractSlot,
+    DeliveryState, ExecutionContextScope, FsConstraints, InjectionReceipt, LeaseEpoch,
+    LogicalCallId, ModuleId, ModuleManifest, MountMode, PolicyEpoch, PromptRegion,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput, TrustClass, TurnId,
+};
+use oms_sdk::{
+    default_handshake_info, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, RpcToolClient, RpcToolServer, SdkError, Tool,
+    ToolExecutionContext, ToolStreamEvent,
+};
+use oms_wire::proto::{
+    self, data, envelope::Body, finish, host_call, host_reply, open, Envelope, WireApprovalSeverity,
+    WireFaultCode, WireHostOpKind, WireMountMode, WireNonExecutionProof, WireSchedulingClass,
+    WireSpeculationClass, WireToolDescriptor, WireTrustClass,
+};
+use oms_wire::{
+    open_tool_list, read_frame, write_frame, write_raw_framed_bytes, InvocationEvent, RpcEndpoint,
+    WireDeadlines, WireError, WireLimits,
+};
+use prost::Message;
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+// ============================================================================
+// Helper Fixtures
+// ============================================================================
+
+fn host_handshake(limits: &WireLimits) -> proto::HandshakeInfo {
+    default_handshake_info(
+        "oms-runtime-test",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        limits,
+    )
+}
+
+fn plugin_handshake(limits: &WireLimits) -> proto::HandshakeInfo {
+    default_handshake_info(
+        "oms-tool-conformance",
+        "0.1.0",
+        TrustClass::ConfinedNative,
+        &[ContractSlot::Tool],
+        limits,
+    )
+}
+
+struct InMemoryHostCapProxy {
+    allowed_root: ResourceHandleId,
+    expected_lease_epoch: LeaseEpoch,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl InMemoryHostCapProxy {
+    fn new(root: &str, lease_epoch: u64) -> Self {
+        let mut files = BTreeMap::new();
+        files.insert("README.md".to_owned(), b"Hello from OMS v2 brokered FS!".to_vec());
+        files.insert(
+            "src/main.rs".to_owned(),
+            b"fn main() { println!(\"confined\"); }\n".to_vec(),
+        );
+        Self {
+            allowed_root: ResourceHandleId::new(root).unwrap(),
+            expected_lease_epoch: LeaseEpoch::new(lease_epoch),
+            files,
+        }
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for InMemoryHostCapProxy {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied(format!(
+                "unauthorized root handle `{}`",
+                req.root_handle
+            )));
+        }
+        if req.lease_epoch != self.expected_lease_epoch {
+            return Err(SdkError::StaleEpoch(format!(
+                "expected lease_epoch {}, got {}",
+                self.expected_lease_epoch, req.lease_epoch
+            )));
+        }
+        let Some(bytes) = self.files.get(req.relative_path.as_str()) else {
+            return Err(SdkError::NotFound(format!(
+                "file `{}` not found",
+                req.relative_path
+            )));
+        };
+        let start = (req.offset as usize).min(bytes.len());
+        let max_len = if req.max_bytes == 0 {
+            bytes.len()
+        } else {
+            req.max_bytes as usize
+        };
+        let end = start.saturating_add(max_len).min(bytes.len());
+        Ok(HostFsReadResponse {
+            content: bytes[start..end].to_vec(),
+            eof: end == bytes.len(),
+            total_size: bytes.len() as u64,
+        })
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied(format!(
+                "unauthorized root handle `{}`",
+                req.root_handle
+            )));
+        }
+        if req.lease_epoch != self.expected_lease_epoch {
+            return Err(SdkError::StaleEpoch(format!(
+                "expected lease_epoch {}, got {}",
+                self.expected_lease_epoch, req.lease_epoch
+            )));
+        }
+        let prefix = req.relative_path.as_str();
+        let mut entries = Vec::new();
+        for (path, data) in &self.files {
+            if prefix.is_empty() || path.starts_with(prefix) {
+                entries.push(HostFsDirEntry {
+                    name: path.clone(),
+                    is_dir: false,
+                    byte_size: data.len() as u64,
+                });
+            }
+        }
+        let max = if req.max_entries == 0 {
+            entries.len()
+        } else {
+            req.max_entries as usize
+        };
+        let truncated = entries.len() > max;
+        entries.truncate(max);
+        Ok(HostFsListResponse { entries, truncated })
+    }
+}
+
+/// Tool that issues mid-invocation `HostCall`s (`fs_list` + `fs_read`) and streams progress.
+struct BrokeredReadTool;
+
+#[async_trait]
+impl Tool for BrokeredReadTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: "brokered_read".to_owned(),
+            description: "Lists and reads files via HostCall capability broker".to_owned(),
+            input_schema_json: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root_handle": { "type": "string" },
+                    "path": { "type": "string" },
+                    "lease_epoch": { "type": "integer" }
+                },
+                "required": ["root_handle", "path"]
+            }),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: vec![CapabilitySpec::FsRead {
+                root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(65536),
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let root_str = invocation.arguments_json["root_handle"]
+            .as_str()
+            .unwrap_or("workspace-root");
+        let path_str = invocation.arguments_json["path"]
+            .as_str()
+            .unwrap_or("README.md");
+        let lease_epoch = LeaseEpoch::new(
+            invocation.arguments_json["lease_epoch"]
+                .as_u64()
+                .unwrap_or(7),
+        );
+
+        let root_handle = ResourceHandleId::new(root_str)?;
+        let rel_path = RelativeResourcePath::parse(path_str)?;
+
+        ctx.progress.emit("listing workspace", Some(1), Some(2)).await?;
+
+        // Mid-invocation HostCall #1: fs_list
+        let list_resp = ctx
+            .host_caps
+            .fs_list(HostFsListRequest {
+                root_handle: root_handle.clone(),
+                relative_path: RelativeResourcePath::root(),
+                max_entries: 64,
+                lease_epoch,
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            })
+            .await?;
+
+        // Mid-invocation HostCall #2: fs_read
+        let read_resp = ctx
+            .host_caps
+            .fs_read(HostFsReadRequest {
+                root_handle,
+                relative_path: rel_path,
+                offset: 0,
+                max_bytes: 4096,
+                lease_epoch,
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            })
+            .await?;
+
+        ctx.progress
+            .emit(
+                "read completed",
+                Some(read_resp.content.len() as u64),
+                Some(read_resp.total_size),
+            )
+            .await?;
+
+        let content_text = String::from_utf8_lossy(&read_resp.content).into_owned();
+        Ok(ToolOutput {
+            content_blocks: vec![ContentBlock::Text { text: content_text }],
+            details_json: serde_json::json!({
+                "listed_count": list_resp.entries.len(),
+                "total_size": read_resp.total_size,
+                "eof": read_resp.eof,
+            }),
+            is_error: false,
+            artifacts: Vec::new(),
+        })
+    }
+}
+
+/// Tool that floods progress updates until cancelled or finished (for Scenario 8B).
+struct FloodProgressTool;
+
+#[async_trait]
+impl Tool for FloodProgressTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: "flood_progress".to_owned(),
+            description: "Emits high-volume progress updates respecting flow control".to_owned(),
+            input_schema_json: serde_json::json!({"type": "object"}),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: Vec::new(),
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let count = invocation.arguments_json["count"].as_u64().unwrap_or(500);
+        let chunk_size = invocation.arguments_json["chunk_size"]
+            .as_u64()
+            .unwrap_or(256) as usize;
+        let payload = vec![b'X'; chunk_size];
+
+        for i in 0..count {
+            if ctx.cancel.is_cancelled() {
+                return Err(SdkError::Cancelled("observed cancel signal".into()));
+            }
+            ctx.progress
+                .emit_with_chunk(
+                    format!("chunk-{i}"),
+                    Some((i + 1) * chunk_size as u64),
+                    Some(count * chunk_size as u64),
+                    payload.clone(),
+                )
+                .await?;
+        }
+        Ok(ToolOutput::text(format!("emitted {count} chunks")))
+    }
+}
+
+async fn perform_raw_peer_handshake<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    epoch: u64,
+    limits: &WireLimits,
+) -> Envelope
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let peer_hello = Envelope {
+        connection_epoch: epoch,
+        request_id: 0,
+        parent_request_id: 0,
+        stream_id: 0,
+        sequence: 0,
+        body: Some(Body::Hello(proto::Hello {
+            info: Some(plugin_handshake(limits)),
+        })),
+    };
+    let (write_res, read_res) = tokio::join!(
+        write_frame(writer, &peer_hello, limits.max_frame_bytes),
+        read_frame(reader, limits.max_frame_bytes),
+    );
+    write_res.expect("raw peer write Hello");
+    read_res
+        .expect("raw peer read Hello")
+        .expect("host Hello frame")
+        .0
+}
+
+// ============================================================================
+// TEST 1: Protobuf Framing Roundtrip, Pre-Allocation Limit, Fail-Closed Enums
+// ============================================================================
+
+#[tokio::test]
+async fn test_1_framing_roundtrip_oversized_prealloc_and_fail_closed_enums() {
+    let max_frame = 4096u32;
+
+    // 1A. Roundtrip every Envelope::Body variant cleanly.
+    let envelopes = vec![
+        Envelope {
+            connection_epoch: 10,
+            request_id: 0,
+            parent_request_id: 0,
+            stream_id: 0,
+            sequence: 0,
+            body: Some(Body::Hello(proto::Hello {
+                info: Some(plugin_handshake(&WireLimits::default())),
+            })),
+        },
+        Envelope {
+            connection_epoch: 10,
+            request_id: 1,
+            parent_request_id: 0,
+            stream_id: 1,
+            sequence: 0,
+            body: Some(Body::Open(open_tool_list(8192))),
+        },
+        Envelope {
+            connection_epoch: 10,
+            request_id: 1,
+            parent_request_id: 0,
+            stream_id: 1,
+            sequence: 0,
+            body: Some(Body::Data(proto::Data {
+                payload: Some(data::Payload::ToolProgress(proto::ToolProgress {
+                    logical_call_id: 9,
+                    message: "reading".into(),
+                    bytes_processed: 128,
+                    total_bytes: 512,
+                    chunk: b"abc".to_vec(),
+                })),
+            })),
+        },
+        Envelope {
+            connection_epoch: 10,
+            request_id: 1,
+            parent_request_id: 0,
+            stream_id: 1,
+            sequence: 0,
+            body: Some(Body::WindowUpdate(proto::WindowUpdate { credit_bytes: 512 })),
+        },
+        Envelope {
+            connection_epoch: 10,
+            request_id: 1,
+            parent_request_id: 0,
+            stream_id: 1,
+            sequence: 1,
+            body: Some(Body::Finish(proto::Finish {
+                payload: Some(finish::Payload::ToolResult(proto::ToolResult {
+                    logical_call_id: 9,
+                    is_error: false,
+                    content_blocks_json: "[]".into(),
+                    details_json: "null".into(),
+                    artifacts_json: "[]".into(),
+                })),
+            })),
+        },
+        Envelope {
+            connection_epoch: 10,
+            request_id: 1,
+            parent_request_id: 0,
+            stream_id: 1,
+            sequence: 0,
+            body: Some(Body::Cancel(proto::Cancel {
+                reason: "user cancel".into(),
+            })),
+        },
+        Envelope {
+            connection_epoch: 10,
+            request_id: 1,
+            parent_request_id: 0,
+            stream_id: 1,
+            sequence: 0,
+            body: Some(Body::CancelAck(proto::CancelAck {
+                non_execution_proof: WireNonExecutionProof::PreDispatchRejected as i32,
+                detail: "stopped before IO".into(),
+            })),
+        },
+        Envelope {
+            connection_epoch: 10,
+            request_id: 2,
+            parent_request_id: 1,
+            stream_id: 2,
+            sequence: 0,
+            body: Some(Body::HostCall(proto::HostCall {
+                op_kind: WireHostOpKind::FsRead as i32,
+                callback_depth: 1,
+                payload: Some(host_call::Payload::FsRead(proto::HostFsReadRequest {
+                    root_handle: "workspace".into(),
+                    relative_path: "README.md".into(),
+                    offset: 0,
+                    max_bytes: 1024,
+                    lease_epoch: 1,
+                    policy_epoch: 1,
+                    capability_epoch: 1,
+                })),
+            })),
+        },
+        Envelope {
+            connection_epoch: 10,
+            request_id: 2,
+            parent_request_id: 1,
+            stream_id: 2,
+            sequence: 0,
+            body: Some(Body::HostReply(proto::HostReply {
+                result: Some(host_reply::Result::FsRead(proto::HostFsReadResponse {
+                    content: b"ok".to_vec(),
+                    eof: true,
+                    total_size: 2,
+                })),
+            })),
+        },
+        Envelope {
+            connection_epoch: 10,
+            request_id: 0,
+            parent_request_id: 0,
+            stream_id: 0,
+            sequence: 0,
+            body: Some(Body::Fault(proto::Fault {
+                code: WireFaultCode::Overload as i32,
+                message: "backpressure".into(),
+                fatal: true,
+            })),
+        },
+    ];
+
+    let mut wire_buf = Vec::new();
+    for env in &envelopes {
+        write_frame(&mut wire_buf, env, max_frame)
+            .await
+            .expect("write valid envelope");
+    }
+
+    let mut cursor = Cursor::new(wire_buf);
+    for expected in &envelopes {
+        let (decoded, _bytes) = read_frame(&mut cursor, max_frame)
+            .await
+            .expect("decode valid envelope")
+            .expect("non-EOF frame");
+        assert_eq!(&decoded, expected);
+    }
+    assert!(read_frame(&mut cursor, max_frame).await.unwrap().is_none());
+
+    // 1B. Oversized frame MUST be rejected BEFORE allocation!
+    // Write a 4 GiB length header (`0xFFFF_FFFF`) with ZERO trailing bytes.
+    // If read_frame attempted to allocate before checking, it would OOM or hit UnexpectedEof!
+    let huge_header = u32::MAX.to_be_bytes().to_vec();
+    let mut huge_cursor = Cursor::new(huge_header);
+    let err = read_frame(&mut huge_cursor, max_frame)
+        .await
+        .expect_err("must reject 4 GiB frame before allocation");
+    assert_eq!(
+        err,
+        WireError::FrameTooLarge {
+            frame_bytes: u32::MAX,
+            max_frame_bytes: max_frame,
+        }
+    );
+
+    // 1C. Unknown & UNSPECIFIED (= 0) security enums MUST decode fail-closed!
+    let bad_envelopes: Vec<(&str, Envelope)> = vec![
+        (
+            "Hello trust_class = UNSPECIFIED (0)",
+            Envelope {
+                connection_epoch: 1,
+                request_id: 0,
+                parent_request_id: 0,
+                stream_id: 0,
+                sequence: 0,
+                body: Some(Body::Hello(proto::Hello {
+                    info: Some(proto::HandshakeInfo {
+                        trust_class: WireTrustClass::Unspecified as i32,
+                        ..plugin_handshake(&WireLimits::default())
+                    }),
+                })),
+            },
+        ),
+        (
+            "Hello trust_class = unknown (99)",
+            Envelope {
+                connection_epoch: 1,
+                request_id: 0,
+                parent_request_id: 0,
+                stream_id: 0,
+                sequence: 0,
+                body: Some(Body::Hello(proto::Hello {
+                    info: Some(proto::HandshakeInfo {
+                        trust_class: 99,
+                        ..plugin_handshake(&WireLimits::default())
+                    }),
+                })),
+            },
+        ),
+        (
+            "Fault code = UNSPECIFIED (0)",
+            Envelope {
+                connection_epoch: 1,
+                request_id: 0,
+                parent_request_id: 0,
+                stream_id: 0,
+                sequence: 0,
+                body: Some(Body::Fault(proto::Fault {
+                    code: 0,
+                    message: "bad".into(),
+                    fatal: true,
+                })),
+            },
+        ),
+        (
+            "Fault code = unknown (777)",
+            Envelope {
+                connection_epoch: 1,
+                request_id: 0,
+                parent_request_id: 0,
+                stream_id: 0,
+                sequence: 0,
+                body: Some(Body::Fault(proto::Fault {
+                    code: 777,
+                    message: "future fault".into(),
+                    fatal: true,
+                })),
+            },
+        ),
+        (
+            "CancelAck non_execution_proof = unknown (42)",
+            Envelope {
+                connection_epoch: 1,
+                request_id: 1,
+                parent_request_id: 0,
+                stream_id: 1,
+                sequence: 0,
+                body: Some(Body::CancelAck(proto::CancelAck {
+                    non_execution_proof: 42,
+                    detail: "unknown".into(),
+                })),
+            },
+        ),
+        (
+            "HostCall op_kind = unknown (55)",
+            Envelope {
+                connection_epoch: 1,
+                request_id: 2,
+                parent_request_id: 1,
+                stream_id: 2,
+                sequence: 0,
+                body: Some(Body::HostCall(proto::HostCall {
+                    op_kind: 55,
+                    callback_depth: 1,
+                    payload: None,
+                })),
+            },
+        ),
+        (
+            "HostReply error code = UNSPECIFIED (0)",
+            Envelope {
+                connection_epoch: 1,
+                request_id: 2,
+                parent_request_id: 1,
+                stream_id: 2,
+                sequence: 0,
+                body: Some(Body::HostReply(proto::HostReply {
+                    result: Some(host_reply::Result::Error(proto::HostCallError {
+                        code: 0,
+                        message: "bad error".into(),
+                    })),
+                })),
+            },
+        ),
+        (
+            "WireToolDescriptor scheduling_class = unknown (88)",
+            Envelope {
+                connection_epoch: 1,
+                request_id: 1,
+                parent_request_id: 0,
+                stream_id: 1,
+                sequence: 0,
+                body: Some(Body::Finish(proto::Finish {
+                    payload: Some(finish::Payload::ToolList(proto::ToolListResponse {
+                        tools: vec![WireToolDescriptor {
+                            tool_id: "t".into(),
+                            description: "d".into(),
+                            input_schema_json: "{}".into(),
+                            scheduling_class: 88,
+                            approval_severity: WireApprovalSeverity::Low as i32,
+                            speculation_class: WireSpeculationClass::None as i32,
+                            mount_mode: WireMountMode::TopLevel as i32,
+                            required_capabilities_json: "[]".into(),
+                            conflict_footprint_json: String::new(),
+                        }],
+                    })),
+                })),
+            },
+        ),
+        (
+            "WireToolDescriptor mount_mode = UNSPECIFIED (0)",
+            Envelope {
+                connection_epoch: 1,
+                request_id: 1,
+                parent_request_id: 0,
+                stream_id: 1,
+                sequence: 0,
+                body: Some(Body::Finish(proto::Finish {
+                    payload: Some(finish::Payload::ToolList(proto::ToolListResponse {
+                        tools: vec![WireToolDescriptor {
+                            tool_id: "t".into(),
+                            description: "d".into(),
+                            input_schema_json: "{}".into(),
+                            scheduling_class: WireSchedulingClass::Read as i32,
+                            approval_severity: WireApprovalSeverity::Low as i32,
+                            speculation_class: WireSpeculationClass::None as i32,
+                            mount_mode: 0,
+                            required_capabilities_json: "[]".into(),
+                            conflict_footprint_json: String::new(),
+                        }],
+                    })),
+                })),
+            },
+        ),
+    ];
+
+    for (label, bad_env) in bad_envelopes {
+        let mut raw_bytes = Vec::new();
+        bad_env.encode(&mut raw_bytes).unwrap();
+        let mut framed = Vec::new();
+        write_raw_framed_bytes(&mut framed, &raw_bytes)
+            .await
+            .unwrap();
+
+        let mut c = Cursor::new(framed);
+        let err = read_frame(&mut c, max_frame)
+            .await
+            .expect_err(&format!("case `{label}` MUST fail closed"));
+        assert!(
+            matches!(err, WireError::UnknownSecurityEnum { .. }),
+            "case `{label}` expected UnknownSecurityEnum, got {err:?}"
+        );
+    }
+}
+
+// ============================================================================
+// TEST 2 (Scenario 9): Mid-Invocation HostCall Callbacks Over Same Duplex Pipe
+// ============================================================================
+
+#[tokio::test]
+async fn test_2_scenario_9_mid_invocation_host_call_callbacks_zero_deadlock() {
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines::default();
+    let epoch = ConnectionEpoch::new(100);
+
+    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+    let server = RpcToolServer::new(plugin_handshake(&limits))
+        .with_tool(Arc::new(BrokeredReadTool))
+        .with_limits(limits.clone())
+        .with_deadlines(deadlines.clone());
+
+    let server_task = tokio::spawn(async move { server.serve(plugin_r, plugin_w, epoch).await });
+
+    let proxy = Arc::new(InMemoryHostCapProxy::new("workspace-root", 7));
+    let client = RpcToolClient::connect(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        proxy,
+        limits,
+        deadlines,
+    )
+    .await
+    .expect("connect RpcToolClient");
+
+    // 2A. List tools roundtrip.
+    let descriptors = client.list_tools().await.expect("list_tools");
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(descriptors[0].tool_id, "brokered_read");
+    assert_eq!(descriptors[0].scheduling_class, SchedulingClass::Read);
+    assert_eq!(descriptors[0].mount_mode, MountMode::TopLevel);
+
+    // 2B. Single streaming invocation issuing BOTH fs_list & fs_read HostCalls mid-flight!
+    let mut stream = client
+        .invoke_tool_streaming(ToolInvocation {
+            logical_call_id: LogicalCallId::new(1),
+            tool_id: "brokered_read".into(),
+            arguments_json: serde_json::json!({
+                "root_handle": "workspace-root",
+                "path": "README.md",
+                "lease_epoch": 7
+            }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: Vec::new(),
+        })
+        .await
+        .expect("start streaming invocation");
+
+    let mut progress_messages = Vec::new();
+    let mut terminal_count = 0usize;
+    let mut output_opt = None;
+
+    while let Some(ev) = stream.next_event().await {
+        match ev {
+            ToolStreamEvent::Progress { update, .. } => {
+                progress_messages.push(update.message);
+            }
+            ToolStreamEvent::Terminal(res) => {
+                terminal_count += 1;
+                output_opt = Some(res.expect("tool succeeded"));
+            }
+        }
+    }
+    assert_eq!(terminal_count, 1, "must receive exactly one terminal outcome");
+    assert!(stream.next_event().await.is_none());
+    assert_eq!(
+        progress_messages,
+        vec!["listing workspace".to_owned(), "read completed".to_owned()]
+    );
+    let output = output_opt.unwrap();
+    assert!(!output.is_error);
+    assert_eq!(
+        output.content_blocks,
+        vec![ContentBlock::Text {
+            text: "Hello from OMS v2 brokered FS!".into()
+        }]
+    );
+    assert_eq!(output.details_json["listed_count"], 2);
+
+    // 2C. Fire 4 concurrent invocations simultaneously — ALL issuing mid-invocation HostCalls
+    // over the exact same duplex connection with zero deadlock!
+    let mut futs = Vec::new();
+    for i in 0..4u64 {
+        let path = if i % 2 == 0 { "README.md" } else { "src/main.rs" };
+        let inv = ToolInvocation {
+            logical_call_id: LogicalCallId::new(10 + i),
+            tool_id: "brokered_read".into(),
+            arguments_json: serde_json::json!({
+                "root_handle": "workspace-root",
+                "path": path,
+                "lease_epoch": 7
+            }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: Vec::new(),
+        };
+        futs.push(client.invoke_tool(inv));
+    }
+    let results = futures_join_all(futs).await;
+    for res in results {
+        let out = res.expect("concurrent mid-invocation HostCall must succeed");
+        assert!(!out.is_error);
+    }
+
+    // 2D. Unauthorized root handle & stale lease_epoch MUST be denied via HostCapProxy!
+    let denied = client
+        .invoke_tool(ToolInvocation {
+            logical_call_id: LogicalCallId::new(99),
+            tool_id: "brokered_read".into(),
+            arguments_json: serde_json::json!({
+                "root_handle": "etc-secrets",
+                "path": "README.md",
+                "lease_epoch": 7
+            }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: Vec::new(),
+        })
+        .await
+        .expect_err("unauthorized root handle must be denied");
+    assert!(
+        matches!(denied, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied, got {denied:?}"
+    );
+
+    let stale = client
+        .invoke_tool(ToolInvocation {
+            logical_call_id: LogicalCallId::new(100),
+            tool_id: "brokered_read".into(),
+            arguments_json: serde_json::json!({
+                "root_handle": "workspace-root",
+                "path": "README.md",
+                "lease_epoch": 6
+            }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: Vec::new(),
+        })
+        .await
+        .expect_err("stale lease_epoch must be denied");
+    assert!(
+        matches!(stale, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied for stale epoch over wire, got {stale:?}"
+    );
+
+    client.shutdown();
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+async fn futures_join_all<F, T>(futs: Vec<F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut out = Vec::with_capacity(futs.len());
+    // Run concurrently by spawning? No, join using tokio::task::JoinSet or select!
+    // Wait: futs may borrow `client`; use tokio::join! for 4 or sequential? Let's run truly concurrently!
+    // Actually we can use a helper taking 4 futures via tokio::join!
+    // Let's keep this simple or destructure 4 futures cleanly:
+    let mut iter = futs.into_iter();
+    if let (Some(f0), Some(f1), Some(f2), Some(f3)) =
+        (iter.next(), iter.next(), iter.next(), iter.next())
+    {
+        let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
+        out.extend([r0, r1, r2, r3]);
+    }
+    for f in iter {
+        out.push(f.await);
+    }
+    out
+}
+
+// ============================================================================
+// TEST 3 (Scenario 8): Progress Data Flood — Bounded Memory, Credit Violation
+// Teardown, & Priority Cancellation Responsiveness
+// ============================================================================
+
+#[tokio::test]
+async fn test_3a_scenario_8_malicious_credit_violation_triggers_deterministic_fault_and_bounds_memory() {
+    let limits = WireLimits {
+        max_frame_bytes: 8192,
+        initial_stream_window_bytes: 512,
+        max_outstanding_bytes: 1024,
+        ..WireLimits::default()
+    };
+    let deadlines = WireDeadlines {
+        write_deadline: Duration::from_secs(2),
+        invocation_deadline: Duration::from_secs(5),
+        ..WireDeadlines::default()
+    };
+    let epoch = ConnectionEpoch::new(8);
+
+    let (host_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+
+    let peer_limits = limits.clone();
+    let peer_task = tokio::spawn(async move {
+        let _hello = perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits).await;
+
+        // Read the Host's Open frame.
+        let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+            .await
+            .expect("read Open")
+            .expect("Open present");
+        let req_id = open_env.request_id;
+
+        // Ignore the 512-byte flow-control window and blast 20 x 200-byte Data frames (4000 bytes!).
+        for seq in 0..20u64 {
+            let env = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: req_id,
+                parent_request_id: 0,
+                stream_id: req_id,
+                sequence: seq,
+                body: Some(Body::Data(proto::Data {
+                    payload: Some(data::Payload::Chunk(vec![0xAB; 200])),
+                })),
+            };
+            if write_frame(&mut peer_w, &env, peer_limits.max_frame_bytes)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        // Observe the typed Fault frame emitted by the Host!
+        let mut observed_fault = None;
+        while let Ok(Some((env, _))) = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await {
+            if let Some(Body::Fault(f)) = env.body {
+                observed_fault = Some(f);
+                break;
+            }
+        }
+        observed_fault
+    });
+
+    let endpoint = RpcEndpoint::connect_host(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        limits.clone(),
+        deadlines,
+    )
+    .await
+    .expect("host connect");
+
+    let mut handle = endpoint
+        .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+        .expect("open invocation");
+
+    // Deliberately pause briefly WITHOUT draining `handle` so flooded Data piles up against window!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Host memory MUST stay strictly bounded <= initial_stream_window_bytes (512) and <= max_outstanding_bytes (1024)!
+    assert!(
+        endpoint.peak_outstanding_bytes() <= limits.max_outstanding_bytes,
+        "peak_outstanding_bytes {} exceeded max_outstanding_bytes {}",
+        endpoint.peak_outstanding_bytes(),
+        limits.max_outstanding_bytes
+    );
+
+    // Drain handle and verify deterministic FlowControlViolation terminal outcome (EXACTLY ONE!).
+    let mut terminal_err = None;
+    let mut terminal_count = 0usize;
+    while let Some(ev) = handle.next_event().await {
+        if let InvocationEvent::Terminal(res) = ev {
+            terminal_count += 1;
+            terminal_err = Some(res.expect_err("credit violation MUST fail stream"));
+        }
+    }
+    assert_eq!(terminal_count, 1);
+    assert!(
+        matches!(terminal_err, Some(WireError::FlowControlViolation { .. })),
+        "expected FlowControlViolation, got {terminal_err:?}"
+    );
+    assert!(endpoint.is_closed());
+
+    let peer_fault = tokio::time::timeout(Duration::from_secs(2), peer_task)
+        .await
+        .expect("peer task finished")
+        .expect("peer task ok")
+        .expect("peer MUST observe typed Fault frame");
+    assert_eq!(
+        peer_fault.code,
+        WireFaultCode::FlowControlViolation as i32
+    );
+    assert!(peer_fault.fatal);
+}
+
+#[tokio::test]
+async fn test_3b_scenario_8_flooding_plugin_bounded_memory_and_responsive_priority_cancel() {
+    let limits = WireLimits {
+        max_frame_bytes: 16 * 1024,
+        initial_stream_window_bytes: 1024,
+        max_outstanding_bytes: 2048,
+        data_queue_capacity: 4,
+        control_queue_capacity: 32,
+        stream_rx_queue_capacity: 8,
+        ..WireLimits::default()
+    };
+    let deadlines = WireDeadlines {
+        write_deadline: Duration::from_secs(5),
+        invocation_deadline: Duration::from_secs(10),
+        cancel_deadline: Duration::from_secs(2),
+        ..WireDeadlines::default()
+    };
+    let epoch = ConnectionEpoch::new(88);
+
+    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+    let server = RpcToolServer::new(plugin_handshake(&limits))
+        .with_tool(Arc::new(FloodProgressTool))
+        .with_limits(limits.clone())
+        .with_deadlines(deadlines.clone());
+    let server_task = tokio::spawn(async move { server.serve(plugin_r, plugin_w, epoch).await });
+
+    let proxy = Arc::new(InMemoryHostCapProxy::new("workspace-root", 1));
+    let client = RpcToolClient::connect(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        proxy,
+        limits.clone(),
+        deadlines,
+    )
+    .await
+    .expect("connect");
+
+    let mut stream = client
+        .invoke_tool_streaming(ToolInvocation {
+            logical_call_id: LogicalCallId::new(808),
+            tool_id: "flood_progress".into(),
+            arguments_json: serde_json::json!({ "count": 500, "chunk_size": 256 }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: Vec::new(),
+        })
+        .await
+        .expect("start flood");
+
+    // Read just 1 progress event, then pause while plugin saturates its flow-control window.
+    match stream.next_event().await {
+        Some(ToolStreamEvent::Progress { .. }) => {}
+        other => panic!("expected first progress update, got {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Host memory MUST remain strictly bounded <= max_outstanding_bytes despite 500 x 256B flood!
+    assert!(
+        client.endpoint().peak_outstanding_bytes() <= limits.max_outstanding_bytes,
+        "peak memory {} exceeded cap {}",
+        client.endpoint().peak_outstanding_bytes(),
+        limits.max_outstanding_bytes
+    );
+
+    // Issue priority Cancel WITHOUT draining the remaining 499 flooded progress chunks!
+    let start = Instant::now();
+    let cancel_res = stream
+        .cancel("user interrupted flood")
+        .await
+        .expect("priority cancel must succeed promptly");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "cancel was not responsive: {:?}",
+        start.elapsed()
+    );
+    match cancel_res {
+        oms_wire::CancelOutcome::Acknowledged {
+            non_execution_proof,
+            ..
+        } => {
+            assert_eq!(non_execution_proof, WireNonExecutionProof::None);
+        }
+        oms_wire::CancelOutcome::StreamAlreadyTerminated => {}
+    }
+
+    // Stream MUST finish with exactly one terminal outcome!
+    let mut terminals = 0usize;
+    while let Some(ev) = stream.next_event().await {
+        if let ToolStreamEvent::Terminal(_) = ev {
+            terminals += 1;
+        }
+    }
+    assert_eq!(terminals, 1);
+
+    client.shutdown();
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+// ============================================================================
+// TEST 4 (R17 Stalled Peer): Silent Hang, Write Stall, & Cancel Stall
+// Each MUST trigger local teardown and synthesize EXACTLY ONE local terminal
+// outcome per open stream WITHOUT peer cooperation or Fault delivery!
+// ============================================================================
+
+#[tokio::test]
+async fn test_4a_r17_silent_stalled_peer_synthesizes_exact_one_terminal_per_open_stream() {
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines {
+        handshake_deadline: Duration::from_secs(2),
+        write_deadline: Duration::from_secs(2),
+        invocation_deadline: Duration::from_millis(150),
+        callback_deadline: Duration::from_secs(2),
+        cancel_deadline: Duration::from_secs(2),
+    };
+    let epoch = ConnectionEpoch::new(17);
+
+    let (host_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+
+    // Peer completes handshake, reads 3 Open frames, then hangs silently forever (0 limit violations!).
+    let peer_limits = limits.clone();
+    let peer_task = tokio::spawn(async move {
+        let _hello =
+            perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                .await;
+        for _ in 0..3 {
+            let _ = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;
+        }
+        // Keep handles alive silently without reading or writing!
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop((peer_r, peer_w));
+    });
+
+    let endpoint = RpcEndpoint::connect_host(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        limits.clone(),
+        deadlines,
+    )
+    .await
+    .expect("handshake succeeds");
+
+    // Open 3 concurrent streams simultaneously.
+    let mut h1 = endpoint
+        .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+        .unwrap();
+    let mut h2 = endpoint
+        .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+        .unwrap();
+    let mut h3 = endpoint
+        .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+        .unwrap();
+
+    let start = Instant::now();
+    let (e1, e2, e3) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(h1.next_event(), h2.next_event(), h3.next_event())
+    })
+    .await
+    .expect("R17 invocation_deadline MUST fire without peer cooperation");
+
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    // Every single open stream receives EXACTLY ONE local terminal outcome!
+    for (idx, ev) in [(1, e1), (2, e2), (3, e3)] {
+        match ev {
+            Some(InvocationEvent::Terminal(Err(WireError::InvocationDeadlineExceeded { .. }))) => {}
+            other => panic!("stream {idx} expected InvocationDeadlineExceeded, got {other:?}"),
+        }
+    }
+    // Confirm strictly AT MOST ONE terminal outcome per stream (second call yields None).
+    assert!(h1.next_event().await.is_none());
+    assert!(h2.next_event().await.is_none());
+    assert!(h3.next_event().await.is_none());
+    assert!(endpoint.is_closed());
+
+    peer_task.abort();
+}
+
+#[tokio::test]
+async fn test_4b_r17_write_stalled_peer_triggers_write_deadline_local_teardown() {
+    let limits = WireLimits {
+        max_frame_bytes: 4096,
+        ..WireLimits::default()
+    };
+    let deadlines = WireDeadlines {
+        handshake_deadline: Duration::from_secs(2),
+        write_deadline: Duration::from_millis(120),
+        invocation_deadline: Duration::from_secs(10), // Much longer than write_deadline!
+        callback_deadline: Duration::from_secs(2),
+        cancel_deadline: Duration::from_secs(2),
+    };
+    let epoch = ConnectionEpoch::new(18);
+
+    // Tiny 256-byte duplex buffer so stopping reads causes write_all to block immediately!
+    let (host_stream, peer_stream) = tokio::io::duplex(256);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+
+    let peer_limits = limits.clone();
+    let peer_task = tokio::spawn(async move {
+        let _hello =
+            perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                .await;
+        // Stop reading completely while keeping pipe open so Host writer stalls!
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop((peer_r, peer_w));
+    });
+
+    let endpoint = RpcEndpoint::connect_host(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        limits,
+        deadlines,
+    )
+    .await
+    .expect("handshake succeeds");
+
+    // Open two streams with 512-byte payloads that exceed the 256-byte unread duplex buffer!
+    let big_open = proto::Open {
+        method: "tool.invoke".into(),
+        initial_window_bytes: 1024,
+        payload: Some(open::Payload::RawPayload(vec![0xCC; 512])),
+    };
+    let mut h1 = endpoint.open_invocation(big_open.clone()).unwrap();
+    let mut h2 = endpoint.open_invocation(big_open).unwrap();
+
+    let start = Instant::now();
+    let (e1, e2) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(h1.next_event(), h2.next_event())
+    })
+    .await
+    .expect("R17 write_deadline MUST fire promptly when peer stops reading");
+
+    assert!(start.elapsed() < Duration::from_secs(1));
+    for (idx, ev) in [(1, e1), (2, e2)] {
+        match ev {
+            Some(InvocationEvent::Terminal(Err(WireError::WriteDeadlineExceeded))) => {}
+            other => panic!("stream {idx} expected WriteDeadlineExceeded, got {other:?}"),
+        }
+    }
+    assert!(h1.next_event().await.is_none());
+    assert!(h2.next_event().await.is_none());
+
+    peer_task.abort();
+}
+
+#[tokio::test]
+async fn test_4c_r17_cancel_stalled_peer_triggers_cancel_deadline_local_teardown() {
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines {
+        handshake_deadline: Duration::from_secs(2),
+        write_deadline: Duration::from_secs(2),
+        invocation_deadline: Duration::from_secs(10),
+        callback_deadline: Duration::from_secs(2),
+        cancel_deadline: Duration::from_millis(120),
+    };
+    let epoch = ConnectionEpoch::new(19);
+
+    let (host_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+
+    let peer_limits = limits.clone();
+    let peer_task = tokio::spawn(async move {
+        let _hello =
+            perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                .await;
+        // Read Open and Cancel, then deliberately ignore Cancel without sending CancelAck!
+        let _open = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;
+        let _cancel = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop((peer_r, peer_w));
+    });
+
+    let endpoint = RpcEndpoint::connect_host(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        limits.clone(),
+        deadlines,
+    )
+    .await
+    .expect("handshake");
+
+    let mut handle = endpoint
+        .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+        .unwrap();
+
+    let cancel_err = handle
+        .cancel("please stop")
+        .await
+        .expect_err("ignored Cancel must hit cancel_deadline");
+    assert!(matches!(
+        cancel_err,
+        WireError::CancelDeadlineExceeded { .. }
+    ));
+
+    // Open stream receives EXACTLY ONE local terminal outcome.
+    match handle.next_event().await {
+        Some(InvocationEvent::Terminal(Err(WireError::CancelDeadlineExceeded { .. }))) => {}
+        other => panic!("expected CancelDeadlineExceeded terminal, got {other:?}"),
+    }
+    assert!(handle.next_event().await.is_none());
+
+    peer_task.abort();
+}
+
+#[tokio::test]
+async fn test_4d_r17_callback_deadline_tears_down_stalled_host_call() {
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines {
+        handshake_deadline: Duration::from_secs(2),
+        write_deadline: Duration::from_secs(2),
+        invocation_deadline: Duration::from_secs(10),
+        callback_deadline: Duration::from_millis(120),
+        cancel_deadline: Duration::from_secs(2),
+    };
+    let epoch = ConnectionEpoch::new(20);
+
+    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+    // Host completes handshake, opens invocation, reads HostCall, then NEVER replies!
+    let host_limits = limits.clone();
+    let host_deadlines = WireDeadlines {
+        invocation_deadline: Duration::from_secs(10),
+        ..deadlines.clone()
+    };
+    let host_task = tokio::spawn(async move {
+        let host = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&host_limits),
+            host_limits.clone(),
+            host_deadlines,
+        )
+        .await
+        .unwrap();
+        let mut cb_rx = host.take_incoming_callbacks().unwrap();
+        let mut handle = host
+            .open_invocation(open_tool_list(host_limits.initial_stream_window_bytes))
+            .unwrap();
+        // Hold incoming HostCall without replying so Plugin hits callback_deadline!
+        let _held_cb = cb_rx.recv().await.expect("received HostCall");
+        let term = handle.next_event().await;
+        (term, host.is_closed())
+    });
+
+    let plugin = RpcEndpoint::accept_plugin(
+        plugin_r,
+        plugin_w,
+        epoch,
+        plugin_handshake(&limits),
+        limits,
+        deadlines,
+    )
+    .await
+    .unwrap();
+    let mut inv_rx = plugin.take_incoming_invocations().unwrap();
+    let inv = inv_rx.recv().await.expect("received Open");
+
+    let start = Instant::now();
+    let cb_err = inv
+        .host_call(
+            WireHostOpKind::FsList,
+            1,
+            host_call::Payload::FsList(proto::HostFsListRequest {
+                root_handle: "workspace-root".into(),
+                relative_path: String::new(),
+                max_entries: 16,
+                lease_epoch: 1,
+                policy_epoch: 1,
+                capability_epoch: 1,
+            }),
+        )
+        .await
+        .expect_err("stalled HostCall MUST hit callback_deadline");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(matches!(cb_err, WireError::CallbackDeadlineExceeded { .. }));
+    assert!(plugin.is_closed());
+
+    let (host_term, _host_closed) = tokio::time::timeout(Duration::from_secs(2), host_task)
+        .await
+        .expect("host task resolved")
+        .expect("host task ok");
+    assert!(matches!(host_term, Some(InvocationEvent::Terminal(Err(_)))));
+}
+
+// ============================================================================
+// TEST 5: Connection Epoch Rejection, Request ID Parity, Ordering, Single Terminal
+// ============================================================================
+
+#[tokio::test]
+async fn test_5a_stale_connection_epoch_rejected_mid_session_and_handshake() {
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines::default();
+
+    // 5A-1: Handshake epoch mismatch rejected immediately.
+    {
+        let (host_stream, peer_stream) = tokio::io::duplex(16 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+        let peer_limits = limits.clone();
+        let peer = tokio::spawn(async move {
+            let stale_hello = Envelope {
+                connection_epoch: 41, // Stale! Host expects 42.
+                request_id: 0,
+                parent_request_id: 0,
+                stream_id: 0,
+                sequence: 0,
+                body: Some(Body::Hello(proto::Hello {
+                    info: Some(plugin_handshake(&peer_limits)),
+                })),
+            };
+            let _ = write_frame(&mut peer_w, &stale_hello, peer_limits.max_frame_bytes).await;
+            let _ = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;
+        });
+
+        let err = match RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            ConnectionEpoch::new(42),
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines.clone(),
+        )
+        .await
+        {
+            Ok(_) => panic!("stale handshake epoch must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err,
+            WireError::EpochMismatch {
+                expected: 42,
+                got: 41
+            }
+        );
+        let _ = peer.await;
+    }
+
+    // 5A-2: Stale connection_epoch on an in-flight post-handshake frame rejected + torn down!
+    {
+        let epoch = ConnectionEpoch::new(42);
+        let (host_stream, peer_stream) = tokio::io::duplex(16 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+        let peer_limits = limits.clone();
+
+        let peer = tokio::spawn(async move {
+            let _ =
+                perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                    .await;
+            let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Send Finish with STALE connection_epoch = 41!
+            let stale_finish = Envelope {
+                connection_epoch: 41,
+                request_id: open_env.request_id,
+                parent_request_id: 0,
+                stream_id: open_env.request_id,
+                sequence: 0,
+                body: Some(Body::Finish(proto::Finish {
+                    payload: Some(finish::Payload::ToolList(proto::ToolListResponse {
+                        tools: Vec::new(),
+                    })),
+                })),
+            };
+            let _ = write_frame(&mut peer_w, &stale_finish, peer_limits.max_frame_bytes).await;
+
+            // Peer should receive Fault(EpochMismatch).
+            let mut fault_code = None;
+            while let Ok(Some((env, _))) = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await
+            {
+                if let Some(Body::Fault(f)) = env.body {
+                    fault_code = Some(f.code);
+                    break;
+                }
+            }
+            fault_code
+        });
+
+        let endpoint = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines,
+        )
+        .await
+        .expect("handshake ok");
+
+        let handle = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .unwrap();
+        let err = handle
+            .wait_finish()
+            .await
+            .expect_err("stale epoch frame must fail stream");
+        assert_eq!(
+            err,
+            WireError::EpochMismatch {
+                expected: 42,
+                got: 41
+            }
+        );
+
+        let peer_fault = peer.await.unwrap();
+        assert_eq!(peer_fault, Some(WireFaultCode::EpochMismatch as i32));
+    }
+}
+
+#[tokio::test]
+async fn test_5b_request_id_parity_sequence_order_and_duplicate_finish_rejection() {
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines::default();
+    let epoch = ConnectionEpoch::new(55);
+
+    // 5B-1: Plugin sends HostCall with ODD request_id (owned by Host!) -> UnauthorizedRequestId.
+    {
+        let (host_stream, peer_stream) = tokio::io::duplex(16 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+        let peer_limits = limits.clone();
+
+        let peer = tokio::spawn(async move {
+            let _ =
+                perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                    .await;
+            let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let bad_cb = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: 99, // Odd -> belongs to Host, NOT Plugin!
+                parent_request_id: open_env.request_id,
+                stream_id: 99,
+                sequence: 0,
+                body: Some(Body::HostCall(proto::HostCall {
+                    op_kind: WireHostOpKind::FsList as i32,
+                    callback_depth: 1,
+                    payload: Some(host_call::Payload::FsList(proto::HostFsListRequest {
+                        root_handle: "workspace".into(),
+                        relative_path: String::new(),
+                        max_entries: 10,
+                        lease_epoch: 1,
+                        policy_epoch: 1,
+                        capability_epoch: 1,
+                    })),
+                })),
+            };
+            let _ = write_frame(&mut peer_w, &bad_cb, peer_limits.max_frame_bytes).await;
+        });
+
+        let endpoint = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines.clone(),
+        )
+        .await
+        .unwrap();
+
+        let handle = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .unwrap();
+        let err = handle.wait_finish().await.expect_err("wrong parity rejected");
+        assert!(matches!(err, WireError::UnauthorizedRequestId { request_id: 99, .. }));
+        let _ = peer.await;
+    }
+
+    // 5B-2: Out-of-order Finish sequence number rejected with ProtocolViolation.
+    {
+        let (host_stream, peer_stream) = tokio::io::duplex(16 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+        let peer_limits = limits.clone();
+
+        let peer = tokio::spawn(async move {
+            let _ =
+                perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                    .await;
+            let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let bad_seq_finish = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: open_env.request_id,
+                parent_request_id: 0,
+                stream_id: open_env.request_id,
+                sequence: 5, // Expected 0!
+                body: Some(Body::Finish(proto::Finish {
+                    payload: Some(finish::Payload::ToolList(proto::ToolListResponse {
+                        tools: Vec::new(),
+                    })),
+                })),
+            };
+            let _ = write_frame(&mut peer_w, &bad_seq_finish, peer_limits.max_frame_bytes).await;
+        });
+
+        let endpoint = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines.clone(),
+        )
+        .await
+        .unwrap();
+
+        let handle = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .unwrap();
+        let err = handle
+            .wait_finish()
+            .await
+            .expect_err("out-of-order Finish sequence must be rejected");
+        assert!(matches!(err, WireError::ProtocolViolation(_)));
+        let _ = peer.await;
+    }
+
+    // 5B-3: Duplicate Finish frame never yields a second terminal outcome and triggers teardown!
+    {
+        let (host_stream, peer_stream) = tokio::io::duplex(16 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+        let peer_limits = limits.clone();
+
+        let peer = tokio::spawn(async move {
+            let _ =
+                perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                    .await;
+            let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let fin = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: open_env.request_id,
+                parent_request_id: 0,
+                stream_id: open_env.request_id,
+                sequence: 0,
+                body: Some(Body::Finish(proto::Finish {
+                    payload: Some(finish::Payload::ToolList(proto::ToolListResponse {
+                        tools: Vec::new(),
+                    })),
+                })),
+            };
+            let _ = write_frame(&mut peer_w, &fin, peer_limits.max_frame_bytes).await;
+            // Illegal second terminal frame for same request_id!
+            let _ = write_frame(&mut peer_w, &fin, peer_limits.max_frame_bytes).await;
+        });
+
+        let endpoint = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines,
+        )
+        .await
+        .unwrap();
+
+        let mut handle = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .unwrap();
+
+        // First terminal outcome is the valid Finish.
+        match handle.next_event().await {
+            Some(InvocationEvent::Terminal(Ok(_))) => {}
+            other => panic!("expected first Finish Ok, got {other:?}"),
+        }
+        // Strictly NO second terminal outcome!
+        assert!(handle.next_event().await.is_none());
+
+        // Endpoint must tear down upon observing the illegal duplicate Finish.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(matches!(
+            endpoint.close_reason(),
+            Some(WireError::ProtocolViolation(_))
+        ));
+        let _ = peer.await;
+    }
+}
+
+#[tokio::test]
+async fn test_5c_callback_depth_and_orphan_parent_request_id_rejected() {
+    let limits = WireLimits {
+        max_callback_depth: 2,
+        ..WireLimits::default()
+    };
+    let deadlines = WireDeadlines::default();
+    let epoch = ConnectionEpoch::new(56);
+
+    // 5C-1: callback_depth > max_callback_depth rejected deterministically!
+    {
+        let (host_stream, peer_stream) = tokio::io::duplex(16 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+        let peer_limits = limits.clone();
+
+        let peer = tokio::spawn(async move {
+            let _ =
+                perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                    .await;
+            let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let too_deep = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: 2,
+                parent_request_id: open_env.request_id,
+                stream_id: 2,
+                sequence: 0,
+                body: Some(Body::HostCall(proto::HostCall {
+                    op_kind: WireHostOpKind::FsList as i32,
+                    callback_depth: 3, // Exceeds max_callback_depth = 2!
+                    payload: Some(host_call::Payload::FsList(proto::HostFsListRequest {
+                        root_handle: "workspace".into(),
+                        relative_path: String::new(),
+                        max_entries: 10,
+                        lease_epoch: 1,
+                        policy_epoch: 1,
+                        capability_epoch: 1,
+                    })),
+                })),
+            };
+            let _ = write_frame(&mut peer_w, &too_deep, peer_limits.max_frame_bytes).await;
+        });
+
+        let endpoint = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines.clone(),
+        )
+        .await
+        .unwrap();
+
+        let handle = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .unwrap();
+        let err = handle
+            .wait_finish()
+            .await
+            .expect_err("excessive callback depth must fail");
+        assert_eq!(
+            err,
+            WireError::CallbackDepthExceeded {
+                depth: 3,
+                max_depth: 2
+            }
+        );
+        let _ = peer.await;
+    }
+
+    // 5C-2: HostCall referencing unknown parent_request_id rejected!
+    {
+        let (host_stream, peer_stream) = tokio::io::duplex(16 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+        let peer_limits = limits.clone();
+
+        let peer = tokio::spawn(async move {
+            let _ =
+                perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                    .await;
+            let _ = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;
+
+            let orphan_cb = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: 2,
+                parent_request_id: 9999, // Unknown parent!
+                stream_id: 2,
+                sequence: 0,
+                body: Some(Body::HostCall(proto::HostCall {
+                    op_kind: WireHostOpKind::FsList as i32,
+                    callback_depth: 1,
+                    payload: Some(host_call::Payload::FsList(proto::HostFsListRequest {
+                        root_handle: "workspace".into(),
+                        relative_path: String::new(),
+                        max_entries: 10,
+                        lease_epoch: 1,
+                        policy_epoch: 1,
+                        capability_epoch: 1,
+                    })),
+                })),
+            };
+            let _ = write_frame(&mut peer_w, &orphan_cb, peer_limits.max_frame_bytes).await;
+        });
+
+        let endpoint = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines,
+        )
+        .await
+        .unwrap();
+
+        let handle = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .unwrap();
+        let err = handle
+            .wait_finish()
+            .await
+            .expect_err("orphan parent_request_id must fail");
+        assert!(matches!(err, WireError::UnauthorizedRequestId { request_id: 2, .. }));
+        let _ = peer.await;
+    }
+}
+
+// ============================================================================
+// TEST 6: Domain Contract Invariants (`oms-contracts`)
+// ============================================================================
+
+#[test]
+fn test_6_oms_contracts_domain_invariants() {
+    // Checked non-wrapping ID overflow.
+    assert_eq!(
+        LogicalCallId::new(u64::MAX).checked_next(),
+        Err(ContractError::IdOverflow("logical_call"))
+    );
+    assert_eq!(
+        LeaseEpoch::initial().checked_next().unwrap(),
+        LeaseEpoch::new(2)
+    );
+
+    // RelativeResourcePath lexical containment (no `..`, no `/`, no `\`, no NUL).
+    assert!(RelativeResourcePath::parse("src/lib.rs").is_ok());
+    assert!(RelativeResourcePath::parse("").unwrap().is_root());
+    assert!(RelativeResourcePath::parse("../etc/passwd").is_err());
+    assert!(RelativeResourcePath::parse("a/../b").is_err());
+    assert!(RelativeResourcePath::parse("/etc/passwd").is_err());
+    assert!(RelativeResourcePath::parse("a\\b").is_err());
+    assert!(RelativeResourcePath::parse("a//b").is_err());
+    assert!(RelativeResourcePath::parse("a\0b").is_err());
+    assert!(RelativeResourcePath::parse("C:foo").is_err());
+
+    // Multi-interface `oms-module.toml` roundtrip & validation.
+    let manifest_toml = r#"
+manifest_schema_version = "0.1.0"
+module_id = "oms-tool-files"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "native_rpc_stdio"
+trust_class = "confined_native"
+entrypoint = "bin/oms-tool-files"
+description = "Confined read-only filesystem tool"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = ["streaming_progress"]
+
+[[interfaces.capabilities]]
+cap = "fs_read"
+root_handle = "workspace-root"
+"#;
+    let parsed = ModuleManifest::from_toml_str(manifest_toml).expect("parse valid oms-module.toml");
+    assert_eq!(parsed.module_id, ModuleId::new("oms-tool-files").unwrap());
+    assert_eq!(parsed.trust_class, TrustClass::ConfinedNative);
+    assert_eq!(parsed.interfaces.len(), 1);
+    assert_eq!(parsed.interfaces[0].slot, ContractSlot::Tool);
+
+    let serialized = parsed.to_toml_string().expect("serialize manifest");
+    let reparsed = ModuleManifest::from_toml_str(&serialized).expect("reparse manifest");
+    assert_eq!(parsed, reparsed);
+
+    // InjectionReceipt delivery state invariants (RFC-0001 §2.2 rule 6 / R12).
+    let base_receipt = InjectionReceipt {
+        injection_id: "inj-1".into(),
+        module_digest: ArtifactDigest::sha256_of(b"memory-mod"),
+        config_digest: ContentDigest::sha256_of(b"cfg"),
+        renderer_version: semver::Version::new(0, 1, 0),
+        placement: PromptRegion::SessionStartMemory,
+        ordering_key: "0001".into(),
+        rendered_content_ref: BlobRef::new("blob:1").unwrap(),
+        rendered_content_digest: ContentDigest::sha256_of(b"rendered prompt"),
+        visibility_scope: ExecutionContextScope::UserGlobal,
+        delivery_state: DeliveryState::Submitted,
+        delivered_at_unix_ms: None,
+    };
+    assert!(base_receipt.validate_delivery_invariants().is_ok());
+
+    // Setting delivered_at on Submitted or DeliveryUnknown or NotDelivered MUST fail!
+    for bad_state in [
+        DeliveryState::Frozen,
+        DeliveryState::Submitted,
+        DeliveryState::NotDelivered,
+        DeliveryState::DeliveryUnknown,
+    ] {
+        let mut r = base_receipt.clone();
+        r.delivery_state = bad_state;
+        r.delivered_at_unix_ms = Some(1_700_000_000_000);
+        assert!(r.validate_delivery_invariants().is_err());
+    }
+    // Acknowledged / CanonicallyAdopted REQUIRE delivered_at_unix_ms!
+    for good_state in [DeliveryState::Acknowledged, DeliveryState::CanonicallyAdopted] {
+        let mut r = base_receipt.clone();
+        r.delivery_state = good_state;
+        r.delivered_at_unix_ms = None;
+        assert!(r.validate_delivery_invariants().is_err());
+        r.delivered_at_unix_ms = Some(1_700_000_000_000);
+        assert!(r.validate_delivery_invariants().is_ok());
+    }
+
+    // Verify AuthorizationBinding serde roundtrip cleanly.
+    let binding = AuthorizationBinding {
+        module_digest: ArtifactDigest::sha256_of(b"tool-bin"),
+        tool_id: "read_file".into(),
+        finalized_op_digest: ContentDigest::sha256_of(b"op"),
+        resolved_resource_ids: vec![ResourceHandleId::new("workspace-root").unwrap()],
+        logical_call_id: LogicalCallId::initial(),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        lease_epoch: LeaseEpoch::initial(),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    };
+    let json = serde_json::to_string(&binding).unwrap();
+    let decoded: AuthorizationBinding = serde_json::from_str(&json).unwrap();
+    assert_eq!(binding, decoded);
+}

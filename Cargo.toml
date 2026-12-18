@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oms-contracts",
+    "crates/oms-wire",
+    "crates/oms-sdk",
+    "crates/conformance",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+oms-contracts = { path = "crates/oms-contracts", version = "0.1.0" }
+oms-wire = { path = "crates/oms-wire", version = "0.1.0" }
+oms-sdk = { path = "crates/oms-sdk", version = "0.1.0" }
+
+async-trait = "0.1"
+bytes = "1"
+prost = "0.14"
+prost-build = "0.14"
+protoc-bin-vendored = "3"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+toml = "0.8"
