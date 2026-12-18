@@ -1,0 +1,69 @@
+package oms:plugin@0.1.0;
+
+/// Host-brokered capability imports exposed to `ConfinedComponent` plugins
+/// (RFC-0001 §4.1, §4.3).
+///
+/// Components receive zero ambient WASI filesystem, network, clock, or
+/// environment authority; all host resource access flows exclusively through
+/// capability-brokered imports validated against live fencing epochs.
+interface host-caps {
+    /// Bounded, handle-scoped filesystem read request.
+    record fs-read-request {
+        /// Opaque host-authorized root directory handle (never a raw OS path).
+        root-handle: string,
+        /// Lexically relative slash-separated path beneath `root-handle`.
+        rel-path: string,
+        /// Starting byte offset within the target file.
+        offset: u64,
+        /// Maximum number of bytes requested (clamped by host broker limits).
+        max-bytes: u64,
+    }
+
+    /// Bounded filesystem read response.
+    record fs-read-response {
+        /// Bytes read from the target file starting at `offset`.
+        bytes: list<u8>,
+        /// Total file size in bytes as observed by the host broker.
+        total-size: u64,
+        /// `true` if additional bytes remain beyond `offset + bytes.len()`.
+        truncated: bool,
+    }
+
+    /// Read bytes from a file beneath an authorized opaque root handle.
+    fs-read: func(req: fs-read-request) -> result<fs-read-response, string>;
+}
+
+/// Slot 3 (`oms.tool`) Component Model export interface (RFC-0001 §4.4).
+interface tool {
+    /// Static tool metadata advertised by a component plugin.
+    record tool-descriptor {
+        name: string,
+        description: string,
+        input-schema-json: string,
+    }
+
+    /// Tool invocation request dispatched from host to guest component.
+    record tool-request {
+        tool-name: string,
+        args-json: string,
+    }
+
+    /// Structured tool invocation response returned to the host.
+    record tool-response {
+        content-text: string,
+        details-json: string,
+        is-error: bool,
+    }
+
+    /// Enumerate all tools exported by this component.
+    list-tools: func() -> list<tool-descriptor>;
+
+    /// Execute a named tool with JSON-encoded arguments.
+    invoke: func(req: tool-request) -> result<tool-response, string>;
+}
+
+/// Canonical `ConfinedComponent` world for OMS v2 tool plugins.
+world tool-plugin {
+    import host-caps;
+    export tool;
+}

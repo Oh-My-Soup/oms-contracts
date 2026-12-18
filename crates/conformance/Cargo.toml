@@ -9,6 +9,10 @@ license.workspace = true
 oms-contracts.workspace = true
 oms-wire.workspace = true
 oms-sdk.workspace = true
+oms-provider-openai = { path = "../../../oms-provider-openai" }
+oms-provider-anthropic = { path = "../../../oms-provider-anthropic" }
+oms-provider-google = { path = "../../../oms-provider-google" }
+oms-kernel = { path = "../../../oms-engine/crates/oms-kernel" }
 async-trait.workspace = true
 prost.workspace = true
 semver.workspace = true

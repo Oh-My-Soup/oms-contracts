@@ -4,6 +4,7 @@ members = [
     "crates/oms-contracts",
     "crates/oms-wire",
     "crates/oms-sdk",
+    "crates/oms-wit",
     "crates/conformance",
 ]
 
