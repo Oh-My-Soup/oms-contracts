@@ -83,12 +83,18 @@ struct InboundCallbackState {
     parent_request_id: u64,
 }
 
+struct AbandonedStreamState {
+    next_expected_seq: u64,
+    recv_window_remaining: usize,
+}
+
 struct EndpointState {
     closed: Option<WireError>,
     next_request_id: u64,
     total_outstanding_bytes: usize,
     peak_outstanding_bytes: usize,
     outbound_streams: HashMap<u64, OutboundStreamState>,
+    abandoned_outbound_streams: HashMap<u64, AbandonedStreamState>,
     inbound_streams: HashMap<u64, InboundStreamState>,
     outbound_callbacks: HashMap<u64, OutboundCallbackState>,
     inbound_callbacks: HashMap<u64, InboundCallbackState>,
@@ -178,6 +184,7 @@ impl EndpointInner {
             st.total_outstanding_bytes = 0;
 
             let streams: Vec<_> = st.outbound_streams.drain().collect();
+            st.abandoned_outbound_streams.clear();
             let callbacks: Vec<_> = st.outbound_callbacks.drain().collect();
             let notifies: Vec<_> = st
                 .inbound_streams
@@ -422,6 +429,7 @@ impl RpcEndpoint {
                 total_outstanding_bytes: 0,
                 peak_outstanding_bytes: 0,
                 outbound_streams: HashMap::new(),
+                abandoned_outbound_streams: HashMap::new(),
                 inbound_streams: HashMap::new(),
                 outbound_callbacks: HashMap::new(),
                 inbound_callbacks: HashMap::new(),
@@ -851,10 +859,68 @@ impl InvocationHandle {
 
 impl Drop for InvocationHandle {
     fn drop(&mut self) {
+        // Prevent any further frames from being accepted into `data_rx` before
+        // tearing down the local stream entry and releasing unread byte accounting.
+        self.data_rx.close();
+
+        let send_cancel = {
+            let mut st = self.inner.lock_state();
+            if st.closed.is_some() {
+                false
+            } else if let Some(mut stream) = st.outbound_streams.remove(&self.request_id) {
+                let should_cancel = !stream.cancelled;
+                drop(stream.data_tx.take());
+                drop(stream.terminal_tx.take());
+                drop(stream.cancel_ack_tx.take());
+                // Wake and disarm the per-stream R17 invocation deadline watchdog so
+                // dropping an unfinished handle never tears down healthy sibling streams.
+                stream.done_notify.notify_waiters();
+
+                // Retain bounded abandoned-stream state until the peer emits its single
+                // terminal Finish/Fault so in-flight Data/HostCall/CancelAck/Finish/Fault
+                // frames for this dropped stream never tear down the multiplexed connection.
+                let max_abandoned = self
+                    .inner
+                    .limits
+                    .max_concurrent_invocations
+                    .saturating_mul(8)
+                    .max(64);
+                if st.abandoned_outbound_streams.len() >= max_abandoned {
+                    if let Some(&oldest_id) = st.abandoned_outbound_streams.keys().min() {
+                        st.abandoned_outbound_streams.remove(&oldest_id);
+                    }
+                }
+                st.abandoned_outbound_streams.insert(
+                    self.request_id,
+                    AbandonedStreamState {
+                        next_expected_seq: stream.next_expected_seq,
+                        recv_window_remaining: stream.recv_window_remaining,
+                    },
+                );
+                should_cancel
+            } else {
+                false
+            }
+        };
+
         // Release any unread buffered byte accounting cleanly.
         while let Ok((_, charge)) = self.data_rx.try_recv() {
             self.inner
                 .release_received_bytes(self.request_id, charge, false);
+        }
+
+        if send_cancel {
+            let cancel_env = Envelope {
+                connection_epoch: self.inner.connection_epoch.as_u64(),
+                request_id: self.request_id,
+                parent_request_id: 0,
+                stream_id: self.request_id,
+                sequence: 0,
+                body: Some(Body::Cancel(proto::Cancel {
+                    reason: "invocation handle dropped before completion".into(),
+                })),
+            };
+            let _ = self.inner.control_tx.try_send(cancel_env);
         }
     }
 }
@@ -974,6 +1040,8 @@ impl InboundInvocation {
         let drain_fut = async {
             loop {
                 let notified = self.data_drained_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let pending = {
                     let st = self.inner.lock_state();
                     if let Some(ref reason) = st.closed {
@@ -988,7 +1056,7 @@ impl InboundInvocation {
                     return Ok(());
                 }
                 tokio::select! {
-                    _ = notified => {}
+                    _ = &mut notified => {}
                     _ = shutdown_rx.changed() => {
                         let reason = self
                             .inner
@@ -1112,40 +1180,80 @@ impl InboundInvocationContext {
     }
 
     /// Send a flow-controlled `Data` frame respecting peer `WindowUpdate` credits.
+    ///
+    /// Cancellation-safe: dropping the returned future at any `.await` point (e.g.
+    /// inside `tokio::select!`) never mutates `send_window_available`, `next_send_seq`,
+    /// or `pending_data_in_queue`, so subsequent `finish()` calls cannot stall or drift.
     pub async fn send_data(&self, data: proto::Data) -> Result<(), WireError> {
         let charge = data_charge_bytes(&data);
         let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
+        let mut data_opt = Some(data);
 
-        // Wait for peer flow-control credits (bounded by write_deadline & cancellation).
-        let seq = tokio::time::timeout(self.inner.deadlines.write_deadline, async {
+        tokio::time::timeout(self.inner.deadlines.write_deadline, async {
             loop {
-                let win_notified = self.window_notify.notified();
+                // Phase 1: Wait for peer flow-control credits WITHOUT holding a `data_tx`
+                // permit and WITHOUT mutating stream state.
+                loop {
+                    let win_notified = self.window_notify.notified();
+                    let cancel_notified = self.cancel_notify.notified();
+                    tokio::pin!(win_notified);
+                    tokio::pin!(cancel_notified);
+                    win_notified.as_mut().enable();
+                    cancel_notified.as_mut().enable();
+                    {
+                        let st = self.inner.lock_state();
+                        if let Some(ref reason) = st.closed {
+                            return Err(reason.clone());
+                        }
+                        let Some(stream) = st.inbound_streams.get(&self.request_id) else {
+                            return Err(WireError::ConnectionClosed("inbound stream ended".into()));
+                        };
+                        if stream.cancelled {
+                            return Err(WireError::ConnectionClosed("invocation cancelled".into()));
+                        }
+                        if stream.send_window_available >= charge {
+                            break;
+                        }
+                    }
+
+                    tokio::select! {
+                        _ = &mut win_notified => {}
+                        _ = &mut cancel_notified => {
+                            return Err(WireError::ConnectionClosed("invocation cancelled".into()));
+                        }
+                        _ = shutdown_rx.changed() => {
+                            let reason = self
+                                .inner
+                                .lock_state()
+                                .closed
+                                .clone()
+                                .unwrap_or_else(|| WireError::ConnectionClosed("closed".into()));
+                            return Err(reason);
+                        }
+                    }
+                }
+
+                // Phase 2: Reserve outbound `data_tx` channel capacity BEFORE mutating
+                // `send_window_available`, `next_send_seq`, or `pending_data_in_queue`.
                 let cancel_notified = self.cancel_notify.notified();
+                tokio::pin!(cancel_notified);
+                cancel_notified.as_mut().enable();
                 {
-                    let mut st = self.inner.lock_state();
+                    let st = self.inner.lock_state();
                     if let Some(ref reason) = st.closed {
                         return Err(reason.clone());
                     }
-                    let Some(stream) = st.inbound_streams.get_mut(&self.request_id) else {
+                    let Some(stream) = st.inbound_streams.get(&self.request_id) else {
                         return Err(WireError::ConnectionClosed("inbound stream ended".into()));
                     };
                     if stream.cancelled {
                         return Err(WireError::ConnectionClosed("invocation cancelled".into()));
                     }
-                    if stream.send_window_available >= charge {
-                        stream.send_window_available -= charge;
-                        let seq = stream.next_send_seq;
-                        stream.next_send_seq = seq.checked_add(1).ok_or_else(|| {
-                            WireError::ProtocolViolation("sequence counter overflow".into())
-                        })?;
-                        stream.pending_data_in_queue += 1;
-                        return Ok(seq);
-                    }
                 }
 
-                tokio::select! {
-                    _ = win_notified => {}
-                    _ = cancel_notified => {
+                let permit = tokio::select! {
+                    biased;
+                    _ = &mut cancel_notified => {
                         return Err(WireError::ConnectionClosed("invocation cancelled".into()));
                     }
                     _ = shutdown_rx.changed() => {
@@ -1157,68 +1265,63 @@ impl InboundInvocationContext {
                             .unwrap_or_else(|| WireError::ConnectionClosed("closed".into()));
                         return Err(reason);
                     }
+                    res = self.inner.data_tx.reserve() => {
+                        res.map_err(|_| {
+                            self.inner
+                                .lock_state()
+                                .closed
+                                .clone()
+                                .unwrap_or_else(|| WireError::ConnectionClosed("writer closed".into()))
+                        })?
+                    }
+                };
+
+                // Phase 3: Atomically re-verify credits & liveness, commit stream counters,
+                // and enqueue synchronously via `permit.send(env)` (zero `.await` points
+                // after state mutation; FIFO queue order matches exact `seq` order).
+                let mut st = self.inner.lock_state();
+                if let Some(ref reason) = st.closed {
+                    return Err(reason.clone());
                 }
+                let Some(stream) = st.inbound_streams.get_mut(&self.request_id) else {
+                    return Err(WireError::ConnectionClosed("inbound stream ended".into()));
+                };
+                if stream.cancelled {
+                    return Err(WireError::ConnectionClosed("invocation cancelled".into()));
+                }
+                if stream.send_window_available < charge {
+                    // Another concurrent sender on the same stream consumed credits while we
+                    // awaited `data_tx.reserve()`; release the permit and wait for credits again.
+                    drop(st);
+                    drop(permit);
+                    continue;
+                }
+                let seq = stream.next_send_seq;
+                let next_seq = seq.checked_add(1).ok_or_else(|| {
+                    WireError::ProtocolViolation("sequence counter overflow".into())
+                })?;
+                stream.send_window_available -= charge;
+                stream.next_send_seq = next_seq;
+                stream.pending_data_in_queue += 1;
+
+                let data = data_opt.take().expect("data moved exactly once");
+                let env = Envelope {
+                    connection_epoch: self.inner.connection_epoch.as_u64(),
+                    request_id: self.request_id,
+                    parent_request_id: 0,
+                    stream_id: self.request_id,
+                    sequence: seq,
+                    body: Some(Body::Data(data)),
+                };
+                permit.send(env);
+                return Ok(());
             }
         })
         .await
         .map_err(|_| {
             self.inner.teardown(WireError::WriteDeadlineExceeded, false);
             WireError::WriteDeadlineExceeded
-        })??;
-
-        let env = Envelope {
-            connection_epoch: self.inner.connection_epoch.as_u64(),
-            request_id: self.request_id,
-            parent_request_id: 0,
-            stream_id: self.request_id,
-            sequence: seq,
-            body: Some(Body::Data(data)),
-        };
-
-        // Send on the dedicated lower-priority `data_tx` channel bounded by write_deadline.
-        let send_fut = async {
-            tokio::select! {
-                res = self.inner.data_tx.send(env) => {
-                    res.map_err(|_| {
-                        self.inner
-                            .lock_state()
-                            .closed
-                            .clone()
-                            .unwrap_or_else(|| WireError::ConnectionClosed("writer closed".into()))
-                    })
-                }
-                _ = self.cancel_notify.notified() => {
-                    Err(WireError::ConnectionClosed("invocation cancelled".into()))
-                }
-                _ = shutdown_rx.changed() => {
-                    Err(self
-                        .inner
-                        .lock_state()
-                        .closed
-                        .clone()
-                        .unwrap_or_else(|| WireError::ConnectionClosed("closed".into())))
-                }
-            }
-        };
-
-        match tokio::time::timeout(self.inner.deadlines.write_deadline, send_fut).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                // Decrement pending count if we aborted before enqueueing.
-                let mut st = self.inner.lock_state();
-                if let Some(stream) = st.inbound_streams.get_mut(&self.request_id) {
-                    stream.pending_data_in_queue = stream.pending_data_in_queue.saturating_sub(1);
-                    if stream.pending_data_in_queue == 0 {
-                        stream.data_drained_notify.notify_waiters();
-                    }
-                }
-                Err(e)
-            }
-            Err(_) => {
-                self.inner.teardown(WireError::WriteDeadlineExceeded, false);
-                Err(WireError::WriteDeadlineExceeded)
-            }
-        }
+        })?
     }
 
     /// Issue a mid-invocation `HostCall` callback over the priority control channel (Scenario 9).
@@ -1326,6 +1429,17 @@ impl IncomingHostCall {
 
     pub fn call(&self) -> &proto::HostCall {
         &self.call
+    }
+
+    /// Returns `true` iff the endpoint is still open and this callback's parent
+    /// outbound stream is still active (not completed, dropped, or cancelled).
+    pub fn is_parent_active(&self) -> bool {
+        let st = self.inner.lock_state();
+        st.closed.is_none()
+            && st
+                .outbound_streams
+                .get(&self.parent_request_id)
+                .is_some_and(|s| !s.cancelled)
     }
 
     /// Reply to this `HostCall` over the reserved priority control channel.
@@ -1666,6 +1780,38 @@ fn dispatch_frame(
                 let current_outstanding = st.total_outstanding_bytes;
 
                 let Some(stream) = st.outbound_streams.get_mut(&request_id) else {
+                    if let Some(abandoned) = st.abandoned_outbound_streams.get_mut(&request_id) {
+                        if sequence != abandoned.next_expected_seq {
+                            let expected = abandoned.next_expected_seq;
+                            drop(st);
+                            inner.fault_and_teardown(
+                                request_id,
+                                WireError::ProtocolViolation(format!(
+                                    "out-of-order Data sequence on abandoned request {request_id}: expected {expected}, got {sequence}"
+                                )),
+                            );
+                            return false;
+                        }
+                        if charge > abandoned.recv_window_remaining {
+                            let window_remaining = abandoned.recv_window_remaining;
+                            drop(st);
+                            inner.fault_and_teardown(
+                                request_id,
+                                WireError::FlowControlViolation {
+                                    request_id,
+                                    charged: charge,
+                                    window_remaining,
+                                    outstanding: current_outstanding,
+                                    max_outstanding,
+                                },
+                            );
+                            return false;
+                        }
+                        abandoned.next_expected_seq = sequence + 1;
+                        abandoned.recv_window_remaining -= charge;
+                        // Discard in-flight Data for dropped handle cleanly without buffering.
+                        return true;
+                    }
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
@@ -1768,6 +1914,23 @@ fn dispatch_frame(
                     return false;
                 }
                 let Some(stream) = st.outbound_streams.get(&request_id) else {
+                    if let Some(abandoned) = st.abandoned_outbound_streams.get(&request_id) {
+                        if sequence != abandoned.next_expected_seq {
+                            let expected = abandoned.next_expected_seq;
+                            drop(st);
+                            inner.fault_and_teardown(
+                                request_id,
+                                WireError::ProtocolViolation(format!(
+                                    "out-of-order Finish sequence on abandoned request {request_id}: expected {expected}, got {sequence}"
+                                )),
+                            );
+                            return false;
+                        }
+                        // Peer completed the abandoned stream cleanly; remove tracking so any
+                        // duplicate terminal frame is still rejected as ProtocolViolation.
+                        st.abandoned_outbound_streams.remove(&request_id);
+                        return true;
+                    }
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
@@ -1864,22 +2027,9 @@ fn dispatch_frame(
                 return false;
             }
 
-            {
+            let abandoned_parent = {
                 let mut st = inner.lock_state();
                 if st.closed.is_some() {
-                    return false;
-                }
-                if !st.outbound_streams.contains_key(&parent_request_id) {
-                    drop(st);
-                    inner.fault_and_teardown(
-                        request_id,
-                        WireError::UnauthorizedRequestId {
-                            request_id,
-                            reason: format!(
-                                "HostCall parent_request_id {parent_request_id} is not an active invocation"
-                            ),
-                        },
-                    );
                     return false;
                 }
                 if st.inbound_callbacks.contains_key(&request_id) {
@@ -1892,19 +2042,57 @@ fn dispatch_frame(
                     );
                     return false;
                 }
-                if st.inbound_callbacks.len() >= inner.limits.max_concurrent_callbacks {
-                    drop(st);
-                    inner.fault_and_teardown(
-                        request_id,
-                        WireError::ConcurrencyLimitExceeded {
-                            kind: "inbound_callbacks",
-                            max: inner.limits.max_concurrent_callbacks,
-                        },
-                    );
-                    return false;
+                if !st.outbound_streams.contains_key(&parent_request_id) {
+                    if st.abandoned_outbound_streams.contains_key(&parent_request_id) {
+                        true
+                    } else {
+                        drop(st);
+                        inner.fault_and_teardown(
+                            request_id,
+                            WireError::UnauthorizedRequestId {
+                                request_id,
+                                reason: format!(
+                                    "HostCall parent_request_id {parent_request_id} is not an active invocation"
+                                ),
+                            },
+                        );
+                        return false;
+                    }
+                } else {
+                    if st.inbound_callbacks.len() >= inner.limits.max_concurrent_callbacks {
+                        drop(st);
+                        inner.fault_and_teardown(
+                            request_id,
+                            WireError::ConcurrencyLimitExceeded {
+                                kind: "inbound_callbacks",
+                                max: inner.limits.max_concurrent_callbacks,
+                            },
+                        );
+                        return false;
+                    }
+                    st.inbound_callbacks
+                        .insert(request_id, InboundCallbackState { parent_request_id });
+                    false
                 }
-                st.inbound_callbacks
-                    .insert(request_id, InboundCallbackState { parent_request_id });
+            };
+
+            if abandoned_parent {
+                // Parent stream handle was dropped locally before this in-flight HostCall arrived:
+                // fail closed immediately without touching HostCapProxy or tearing down sibling streams.
+                let reply_env = Envelope {
+                    connection_epoch: inner.connection_epoch.as_u64(),
+                    request_id,
+                    parent_request_id,
+                    stream_id: request_id,
+                    sequence: 0,
+                    body: Some(Body::HostReply(proto::HostReply {
+                        result: Some(proto::host_reply::Result::Error(proto::HostCallError {
+                            code: WireFaultCode::CapabilityDenied as i32,
+                            message: "parent invocation cancelled".into(),
+                        })),
+                    })),
+                };
+                return inner.enqueue_control_nonblocking(reply_env).is_ok();
             }
 
             let incoming = IncomingHostCall {
@@ -1971,9 +2159,12 @@ fn dispatch_frame(
             }
 
             // Stream-scoped non-fatal Fault: terminate that single stream once.
-            let stream_opt = {
+            let (stream_opt, was_abandoned) = {
                 let mut st = inner.lock_state();
-                st.outbound_streams.remove(&request_id)
+                match st.outbound_streams.remove(&request_id) {
+                    Some(stream) => (Some(stream), false),
+                    None => (None, st.abandoned_outbound_streams.remove(&request_id).is_some()),
+                }
             };
             if let Some(mut stream) = stream_opt {
                 drop(stream.data_tx.take());
@@ -1982,6 +2173,9 @@ fn dispatch_frame(
                 }
                 drop(stream.cancel_ack_tx.take());
                 stream.done_notify.notify_waiters();
+            } else if was_abandoned {
+                // Peer acknowledged cancellation / failed the already-dropped stream cleanly.
+                return true;
             } else {
                 inner.fault_and_teardown(
                     request_id,

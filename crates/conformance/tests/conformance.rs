@@ -42,7 +42,8 @@ use oms_wire::{
 use prost::Message;
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -738,6 +739,31 @@ async fn test_2_scenario_9_mid_invocation_host_call_callbacks_zero_deadlock() {
     assert_eq!(descriptors[0].scheduling_class, SchedulingClass::Read);
     assert_eq!(descriptors[0].mount_mode, MountMode::TopLevel);
 
+    let make_binding = |call_id: u64, root: &str, lease: u64| AuthorizationBinding {
+        module_digest: ArtifactDigest::sha256_of(b"oms-tool-conformance"),
+        tool_id: "brokered_read".into(),
+        finalized_op_digest: ContentDigest::sha256_of(format!("op-{call_id}").as_bytes()),
+        resolved_resource_ids: vec![ResourceHandleId::new(root).unwrap()],
+        logical_call_id: LogicalCallId::new(call_id),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        lease_epoch: LeaseEpoch::new(lease),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    };
+    let workspace_fs_grant = || {
+        vec![CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: Some(65_536),
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        }]
+    };
+
     // 2B. Single streaming invocation issuing BOTH fs_list & fs_read HostCalls mid-flight!
     let mut stream = client
         .invoke_tool_streaming(ToolInvocation {
@@ -751,8 +777,8 @@ async fn test_2_scenario_9_mid_invocation_host_call_callbacks_zero_deadlock() {
             session_id: SessionId::initial(),
             branch_id: BranchId::initial(),
             turn_id: TurnId::initial(),
-            binding: None,
-            granted_capabilities: Vec::new(),
+            binding: Some(make_binding(1, "workspace-root", 7)),
+            granted_capabilities: workspace_fs_grant(),
         })
         .await
         .expect("start streaming invocation");
@@ -804,8 +830,8 @@ async fn test_2_scenario_9_mid_invocation_host_call_callbacks_zero_deadlock() {
             session_id: SessionId::initial(),
             branch_id: BranchId::initial(),
             turn_id: TurnId::initial(),
-            binding: None,
-            granted_capabilities: Vec::new(),
+            binding: Some(make_binding(10 + i, "workspace-root", 7)),
+            granted_capabilities: workspace_fs_grant(),
         };
         futs.push(client.invoke_tool(inv));
     }
@@ -815,7 +841,7 @@ async fn test_2_scenario_9_mid_invocation_host_call_callbacks_zero_deadlock() {
         assert!(!out.is_error);
     }
 
-    // 2D. Unauthorized root handle & stale lease_epoch MUST be denied via HostCapProxy!
+    // 2D. Unauthorized root handle & stale lease_epoch MUST be denied!
     let denied = client
         .invoke_tool(ToolInvocation {
             logical_call_id: LogicalCallId::new(99),
@@ -828,8 +854,8 @@ async fn test_2_scenario_9_mid_invocation_host_call_callbacks_zero_deadlock() {
             session_id: SessionId::initial(),
             branch_id: BranchId::initial(),
             turn_id: TurnId::initial(),
-            binding: None,
-            granted_capabilities: Vec::new(),
+            binding: Some(make_binding(99, "workspace-root", 7)),
+            granted_capabilities: workspace_fs_grant(),
         })
         .await
         .expect_err("unauthorized root handle must be denied");
@@ -850,8 +876,8 @@ async fn test_2_scenario_9_mid_invocation_host_call_callbacks_zero_deadlock() {
             session_id: SessionId::initial(),
             branch_id: BranchId::initial(),
             turn_id: TurnId::initial(),
-            binding: None,
-            granted_capabilities: Vec::new(),
+            binding: Some(make_binding(100, "workspace-root", 6)),
+            granted_capabilities: workspace_fs_grant(),
         })
         .await
         .expect_err("stale lease_epoch must be denied");
@@ -1968,4 +1994,1546 @@ root_handle = "workspace-root"
     let json = serde_json::to_string(&binding).unwrap();
     let decoded: AuthorizationBinding = serde_json::from_str(&json).unwrap();
     assert_eq!(binding, decoded);
+}
+
+// ============================================================================
+// TEST 7 (T1-C1): RPC HostCall Epoch-Fencing Override, No Live-Epoch Oracle,
+// & Fail-Closed Host Capability Containment Enforcement
+// ============================================================================
+
+struct RecordingEpochHostCapProxy {
+    allowed_root: ResourceHandleId,
+    live_lease: LeaseEpoch,
+    live_policy: PolicyEpoch,
+    live_cap: CapabilityEpoch,
+    files: BTreeMap<String, Vec<u8>>,
+    fs_read_calls: AtomicUsize,
+    fs_list_calls: AtomicUsize,
+    observed_epochs: Mutex<Vec<(u64, u64, u64)>>,
+    wrap_epoch_err_as_capability_denied: bool,
+}
+
+impl RecordingEpochHostCapProxy {
+    fn new(root: &str, live_lease: u64, live_policy: u64, live_cap: u64) -> Self {
+        let mut files = BTreeMap::new();
+        files.insert("README.md".to_owned(), b"root readme".to_vec());
+        files.insert("README.MD".to_owned(), b"UPPER readme".to_vec());
+        files.insert("Makefile".to_owned(), b"all:\n".to_vec());
+        files.insert(".md".to_owned(), b"dotfile".to_vec());
+        files.insert("foo.".to_owned(), b"trailing dot".to_vec());
+        files.insert("src/main.rs".to_owned(), b"fn main() {}".to_vec());
+        files.insert("docs/guide.md".to_owned(), b"guide".to_vec());
+        files.insert("docs/nested/deep.md".to_owned(), b"deep".to_vec());
+        files.insert("docs_evil/secret.md".to_owned(), b"SECRET".to_vec());
+        Self {
+            allowed_root: ResourceHandleId::new(root).unwrap(),
+            live_lease: LeaseEpoch::new(live_lease),
+            live_policy: PolicyEpoch::new(live_policy),
+            live_cap: CapabilityEpoch::new(live_cap),
+            files,
+            fs_read_calls: AtomicUsize::new(0),
+            fs_list_calls: AtomicUsize::new(0),
+            observed_epochs: Mutex::new(Vec::new()),
+            wrap_epoch_err_as_capability_denied: false,
+        }
+    }
+
+    fn total_calls(&self) -> usize {
+        self.fs_read_calls.load(Ordering::SeqCst) + self.fs_list_calls.load(Ordering::SeqCst)
+    }
+
+    fn take_observed_epochs(&self) -> Vec<(u64, u64, u64)> {
+        let mut guard = self.observed_epochs.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+
+    fn check_epochs(
+        &self,
+        lease: LeaseEpoch,
+        policy: PolicyEpoch,
+        cap: CapabilityEpoch,
+    ) -> Result<(), SdkError> {
+        self.observed_epochs
+            .lock()
+            .unwrap()
+            .push((lease.as_u64(), policy.as_u64(), cap.as_u64()));
+        if lease != self.live_lease || policy != self.live_policy || cap != self.live_cap {
+            let verbose = format!(
+                "epoch fence mismatch: lease_epoch (got {}, live {}), policy_epoch (got {}, live {}), capability_epoch (got {}, live {})",
+                lease.as_u64(),
+                self.live_lease.as_u64(),
+                policy.as_u64(),
+                self.live_policy.as_u64(),
+                cap.as_u64(),
+                self.live_cap.as_u64(),
+            );
+            if self.wrap_epoch_err_as_capability_denied {
+                return Err(SdkError::CapabilityDenied(verbose));
+            }
+            return Err(SdkError::StaleEpoch(verbose));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for RecordingEpochHostCapProxy {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.fs_read_calls.fetch_add(1, Ordering::SeqCst);
+        self.check_epochs(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unknown root".into()));
+        }
+        let Some(bytes) = self.files.get(req.relative_path.as_str()) else {
+            return Err(SdkError::NotFound(req.relative_path.as_str().to_owned()));
+        };
+        let end = (req.max_bytes as usize).min(bytes.len());
+        Ok(HostFsReadResponse {
+            content: bytes[..end].to_vec(),
+            eof: end == bytes.len(),
+            total_size: bytes.len() as u64,
+        })
+    }
+
+    async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        self.fs_list_calls.fetch_add(1, Ordering::SeqCst);
+        self.check_epochs(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
+        if req.root_handle != self.allowed_root {
+            return Err(SdkError::CapabilityDenied("unknown root".into()));
+        }
+        Ok(HostFsListResponse {
+            entries: vec![HostFsDirEntry {
+                name: "README.md".to_owned(),
+                is_dir: false,
+                byte_size: 11,
+            }],
+            truncated: false,
+        })
+    }
+}
+
+/// Configurable plugin tool that issues raw `fs_read` / `fs_list` `HostCall`s with
+/// attacker-controlled wire epochs and records the exact raw error string returned by
+/// `HostReply::Error`.
+struct ConfigurableHostCallTool {
+    last_host_reply_error: Arc<Mutex<Option<String>>>,
+}
+
+#[async_trait]
+impl Tool for ConfigurableHostCallTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: "direct_host_call".into(),
+            description: "Issues configurable fs_read/fs_list HostCalls".into(),
+            input_schema_json: serde_json::json!({"type": "object"}),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: Vec::new(),
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let op = invocation.arguments_json["op"].as_str().unwrap_or("fs_read");
+        let root_handle = ResourceHandleId::new(
+            invocation.arguments_json["root_handle"]
+                .as_str()
+                .unwrap_or("workspace-root"),
+        )?;
+        let relative_path = RelativeResourcePath::parse(
+            invocation.arguments_json["path"].as_str().unwrap_or(""),
+        )?;
+        let wire_lease = LeaseEpoch::new(
+            invocation.arguments_json["wire_lease"]
+                .as_u64()
+                .unwrap_or(1),
+        );
+        let wire_policy = PolicyEpoch::new(
+            invocation.arguments_json["wire_policy"]
+                .as_u64()
+                .unwrap_or(1),
+        );
+        let wire_cap = CapabilityEpoch::new(
+            invocation.arguments_json["wire_cap"]
+                .as_u64()
+                .unwrap_or(1),
+        );
+
+        match op {
+            "fs_read" => {
+                let max_bytes = invocation.arguments_json["max_bytes"]
+                    .as_u64()
+                    .unwrap_or(64) as u32;
+                let res = ctx
+                    .host_caps
+                    .fs_read(HostFsReadRequest {
+                        root_handle,
+                        relative_path,
+                        offset: 0,
+                        max_bytes,
+                        lease_epoch: wire_lease,
+                        policy_epoch: wire_policy,
+                        capability_epoch: wire_cap,
+                    })
+                    .await;
+                match res {
+                    Ok(resp) => Ok(ToolOutput::text(
+                        String::from_utf8_lossy(&resp.content).into_owned(),
+                    )),
+                    Err(err) => {
+                        let raw_msg = match &err {
+                            SdkError::CapabilityDenied(m)
+                            | SdkError::StaleEpoch(m)
+                            | SdkError::NotFound(m)
+                            | SdkError::InvalidArgument(m)
+                            | SdkError::Internal(m) => m.clone(),
+                            other => other.to_string(),
+                        };
+                        *self.last_host_reply_error.lock().unwrap() = Some(raw_msg);
+                        Err(err)
+                    }
+                }
+            }
+            "fs_list" => {
+                let res = ctx
+                    .host_caps
+                    .fs_list(HostFsListRequest {
+                        root_handle,
+                        relative_path,
+                        max_entries: 32,
+                        lease_epoch: wire_lease,
+                        policy_epoch: wire_policy,
+                        capability_epoch: wire_cap,
+                    })
+                    .await;
+                match res {
+                    Ok(resp) => Ok(ToolOutput::text(format!("entries={}", resp.entries.len()))),
+                    Err(err) => {
+                        let raw_msg = match &err {
+                            SdkError::CapabilityDenied(m)
+                            | SdkError::StaleEpoch(m)
+                            | SdkError::NotFound(m)
+                            | SdkError::InvalidArgument(m)
+                            | SdkError::Internal(m) => m.clone(),
+                            other => other.to_string(),
+                        };
+                        *self.last_host_reply_error.lock().unwrap() = Some(raw_msg);
+                        Err(err)
+                    }
+                }
+            }
+            other => Err(SdkError::InvalidArgument(format!("unknown op {other}"))),
+        }
+    }
+}
+
+fn test_binding(call_id: u64, lease: u64, policy: u64, cap: u64) -> AuthorizationBinding {
+    AuthorizationBinding {
+        module_digest: ArtifactDigest::sha256_of(b"c1-security-test"),
+        tool_id: "direct_host_call".into(),
+        finalized_op_digest: ContentDigest::sha256_of(format!("op-{call_id}").as_bytes()),
+        resolved_resource_ids: vec![ResourceHandleId::new("workspace-root").unwrap()],
+        logical_call_id: LogicalCallId::new(call_id),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        lease_epoch: LeaseEpoch::new(lease),
+        policy_epoch: PolicyEpoch::new(policy),
+        capability_epoch: CapabilityEpoch::new(cap),
+    }
+}
+
+#[tokio::test]
+async fn test_7a_c1_forged_wire_epochs_cannot_bypass_stale_host_binding_and_no_epoch_oracle() {
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines::default();
+    let epoch = ConnectionEpoch::new(701);
+
+    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+    let last_err = Arc::new(Mutex::new(None));
+    let server = RpcToolServer::new(plugin_handshake(&limits))
+        .with_tool(Arc::new(ConfigurableHostCallTool {
+            last_host_reply_error: Arc::clone(&last_err),
+        }))
+        .with_limits(limits.clone())
+        .with_deadlines(deadlines.clone());
+    let server_task = tokio::spawn(async move { server.serve(plugin_r, plugin_w, epoch).await });
+
+    // Live epochs are (777, 888, 999).
+    let proxy = Arc::new(RecordingEpochHostCapProxy::new(
+        "workspace-root",
+        777,
+        888,
+        999,
+    ));
+    let client = RpcToolClient::connect(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        proxy.clone(),
+        limits,
+        deadlines,
+    )
+    .await
+    .expect("connect");
+
+    let full_grant = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(4096),
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+
+    // Attack 1..6: Plugin forges the EXACT live epochs (777, 888, 999) on the wire while the
+    // host AuthorizationBinding carries stale lease / policy / capability epochs on BOTH fs_read & fs_list!
+    let stale_cases = [
+        ("fs_read", "README.md", (1, 888, 999)),
+        ("fs_list", "", (1, 888, 999)),
+        ("fs_read", "README.md", (777, 2, 999)),
+        ("fs_list", "", (777, 2, 999)),
+        ("fs_read", "README.md", (777, 888, 3)),
+        ("fs_list", "", (777, 888, 3)),
+    ];
+
+    for (idx, (op, path, (b_lease, b_policy, b_cap))) in stale_cases.iter().enumerate() {
+        *last_err.lock().unwrap() = None;
+        let call_id = 10 + idx as u64;
+        let err = client
+            .invoke_tool(ToolInvocation {
+                logical_call_id: LogicalCallId::new(call_id),
+                tool_id: "direct_host_call".into(),
+                arguments_json: serde_json::json!({
+                    "op": op,
+                    "root_handle": "workspace-root",
+                    "path": path,
+                    "max_bytes": 64,
+                    // Malicious plugin forges the EXACT live epochs on the wire!
+                    "wire_lease": 777,
+                    "wire_policy": 888,
+                    "wire_cap": 999,
+                }),
+                session_id: SessionId::initial(),
+                branch_id: BranchId::initial(),
+                turn_id: TurnId::initial(),
+                binding: Some(test_binding(call_id, *b_lease, *b_policy, *b_cap)),
+                granted_capabilities: full_grant.clone(),
+            })
+            .await
+            .expect_err("forged wire epochs MUST NOT bypass stale host AuthorizationBinding");
+
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "case {idx} ({op}) expected CapabilityDenied, got {err:?}"
+        );
+
+        // Verify HostCapProxy received the authoritative host binding epochs, NOT forged (777, 888, 999)!
+        assert_eq!(
+            proxy.take_observed_epochs(),
+            vec![(*b_lease, *b_policy, *b_cap)],
+            "host MUST override wire epochs from AuthorizationBinding"
+        );
+
+        // Verify ZERO live-epoch oracle leakage in HostReply::Error seen by the untrusted plugin!
+        let plugin_seen = last_err
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("plugin must have observed scrubbed HostReply::Error");
+        assert_eq!(plugin_seen, "stale authorization epoch");
+        assert!(
+            !plugin_seen.chars().any(|c| c.is_ascii_digit()),
+            "HostReply::Error must contain ZERO digits (no live-epoch oracle), got {plugin_seen:?}"
+        );
+    }
+
+    // Positive control: When host AuthorizationBinding holds live epochs (777, 888, 999),
+    // even bogus wire epochs (0, 0, 0) are authoritatively overridden to (777, 888, 999) and succeed!
+    let ok_out = client
+        .invoke_tool(ToolInvocation {
+            logical_call_id: LogicalCallId::new(50),
+            tool_id: "direct_host_call".into(),
+            arguments_json: serde_json::json!({
+                "op": "fs_read",
+                "root_handle": "workspace-root",
+                "path": "README.md",
+                "max_bytes": 64,
+                "wire_lease": 0,
+                "wire_policy": 0,
+                "wire_cap": 0,
+            }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: Some(test_binding(50, 777, 888, 999)),
+            granted_capabilities: full_grant.clone(),
+        })
+        .await
+        .expect("live host binding must override bogus wire epochs and succeed");
+    assert_eq!(ok_out.content_blocks, vec![ContentBlock::Text { text: "root readme".into() }]);
+    assert_eq!(proxy.take_observed_epochs(), vec![(777, 888, 999)]);
+
+    client.shutdown();
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+
+    // Also verify non-StaleEpoch errors carrying "epoch fence" details are scrubbed identically!
+    let (host_s2, plugin_s2) = tokio::io::duplex(64 * 1024);
+    let (hr2, hw2) = tokio::io::split(host_s2);
+    let (pr2, pw2) = tokio::io::split(plugin_s2);
+    let last_err2 = Arc::new(Mutex::new(None));
+    let server2 = RpcToolServer::new(plugin_handshake(&WireLimits::default()))
+        .with_tool(Arc::new(ConfigurableHostCallTool {
+            last_host_reply_error: Arc::clone(&last_err2),
+        }));
+    let server_task2 = tokio::spawn(async move {
+        server2.serve(pr2, pw2, ConnectionEpoch::new(702)).await
+    });
+
+    let mut wrapped_proxy = RecordingEpochHostCapProxy::new("workspace-root", 555, 666, 777);
+    wrapped_proxy.wrap_epoch_err_as_capability_denied = true;
+    let client2 = RpcToolClient::connect(
+        hr2,
+        hw2,
+        ConnectionEpoch::new(702),
+        host_handshake(&WireLimits::default()),
+        Arc::new(wrapped_proxy),
+        WireLimits::default(),
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("connect 2");
+
+    let _ = client2
+        .invoke_tool(ToolInvocation {
+            logical_call_id: LogicalCallId::new(51),
+            tool_id: "direct_host_call".into(),
+            arguments_json: serde_json::json!({
+                "op": "fs_read",
+                "root_handle": "workspace-root",
+                "path": "README.md",
+                "max_bytes": 64,
+            }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: Some(test_binding(51, 1, 1, 1)),
+            granted_capabilities: full_grant,
+        })
+        .await
+        .expect_err("wrapped epoch fence error must fail");
+    let seen2 = last_err2.lock().unwrap().clone().unwrap();
+    assert_eq!(seen2, "stale authorization epoch");
+
+    client2.shutdown();
+    drop(client2);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task2).await;
+}
+
+#[tokio::test]
+async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_before_host_cap_proxy() {
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines::default();
+    let epoch = ConnectionEpoch::new(703);
+
+    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+    let last_err = Arc::new(Mutex::new(None));
+    let server = RpcToolServer::new(plugin_handshake(&limits))
+        .with_tool(Arc::new(ConfigurableHostCallTool {
+            last_host_reply_error: Arc::clone(&last_err),
+        }))
+        .with_limits(limits.clone())
+        .with_deadlines(deadlines.clone());
+    let server_task = tokio::spawn(async move { server.serve(plugin_r, plugin_w, epoch).await });
+
+    let proxy = Arc::new(RecordingEpochHostCapProxy::new("workspace-root", 1, 1, 1));
+    let client = RpcToolClient::connect(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        proxy.clone(),
+        limits,
+        deadlines,
+    )
+    .await
+    .expect("connect");
+
+    let ws_root = ResourceHandleId::new("workspace-root").unwrap();
+    let full_grant = vec![CapabilitySpec::FsRead {
+        root_handle: ws_root.clone(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(64),
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+
+    // Every case below MUST fail closed BEFORE ever touching `HostCapProxy` (0 calls!).
+    let denied_cases: Vec<(
+        &str,
+        Option<AuthorizationBinding>,
+        Vec<CapabilitySpec>,
+        serde_json::Value,
+        &str,
+    )> = vec![
+        (
+            "binding: None must fail closed",
+            None,
+            full_grant.clone(),
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "README.md", "max_bytes": 32}),
+            "missing host authorization binding",
+        ),
+        (
+            "empty granted_capabilities must fail closed",
+            Some(test_binding(1, 1, 1, 1)),
+            Vec::new(),
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "README.md", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "non-FsRead grant only must fail closed",
+            Some(test_binding(2, 1, 1, 1)),
+            vec![CapabilitySpec::SessionRead { session_scope: None }],
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "README.md", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "wrong root_handle must fail closed",
+            Some(test_binding(3, 1, 1, 1)),
+            full_grant.clone(),
+            serde_json::json!({"op": "fs_read", "root_handle": "secrets-root", "path": "README.md", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "fs_list with allow_list_dir: false must fail closed",
+            Some(test_binding(4, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: false,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            serde_json::json!({"op": "fs_list", "root_handle": "workspace-root", "path": ""}),
+            "capability denied by host grant",
+        ),
+        (
+            "fs_read exceeding max_read_bytes must fail closed",
+            Some(test_binding(5, 1, 1, 1)),
+            full_grant.clone(),
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "README.md", "max_bytes": 65}),
+            "capability denied by host grant",
+        ),
+        (
+            "fs_read max_bytes == 0 bypass with max_read_bytes set must fail closed",
+            Some(test_binding(6, 1, 1, 1)),
+            full_grant.clone(),
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "README.md", "max_bytes": 0}),
+            "capability denied by host grant",
+        ),
+        (
+            "fs_read nested path with allow_subdirectories: false must fail closed",
+            Some(test_binding(7, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: true,
+                    allow_subdirectories: false,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "src/main.rs", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "fs_list subdirectory with allow_subdirectories: false must fail closed",
+            Some(test_binding(8, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: true,
+                    allow_subdirectories: false,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            serde_json::json!({"op": "fs_list", "root_handle": "workspace-root", "path": "src"}),
+            "capability denied by host grant",
+        ),
+        (
+            "subpath prefix outside docs must fail closed",
+            Some(test_binding(9, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: Some(RelativeResourcePath::parse("docs").unwrap()),
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: true,
+                    allow_subdirectories: false,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "README.md", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "subpath prefix-boundary bypass (docs_evil vs docs) must fail closed",
+            Some(test_binding(10, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: Some(RelativeResourcePath::parse("docs").unwrap()),
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "docs_evil/secret.md", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "subpath nested subdir when allow_subdirectories: false must fail closed",
+            Some(test_binding(11, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: Some(RelativeResourcePath::parse("docs").unwrap()),
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: true,
+                    allow_subdirectories: false,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "docs/nested/deep.md", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "disallowed file extension (.rs when only md/.txt allowed) must fail closed",
+            Some(test_binding(12, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: false,
+                    allow_subdirectories: true,
+                    allowed_extensions: vec!["md".into(), ".txt".into()],
+                },
+            }],
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "src/main.rs", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "extensionless file (Makefile) with allowed_extensions must fail closed",
+            Some(test_binding(13, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: false,
+                    allow_subdirectories: true,
+                    allowed_extensions: vec!["md".into()],
+                },
+            }],
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "Makefile", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "dotfile (.md) with allowed_extensions must fail closed",
+            Some(test_binding(14, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: false,
+                    allow_subdirectories: true,
+                    allowed_extensions: vec!["md".into()],
+                },
+            }],
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": ".md", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+        (
+            "trailing-dot filename (foo.) with allowed_extensions must fail closed",
+            Some(test_binding(15, 1, 1, 1)),
+            vec![CapabilitySpec::FsRead {
+                root_handle: ws_root.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(64),
+                    allow_list_dir: false,
+                    allow_subdirectories: true,
+                    allowed_extensions: vec!["md".into()],
+                },
+            }],
+            serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "foo.", "max_bytes": 32}),
+            "capability denied by host grant",
+        ),
+    ];
+
+    for (idx, (label, binding, caps, args, expected_reply)) in denied_cases.into_iter().enumerate() {
+        *last_err.lock().unwrap() = None;
+        let err = client
+            .invoke_tool(ToolInvocation {
+                logical_call_id: LogicalCallId::new(100 + idx as u64),
+                tool_id: "direct_host_call".into(),
+                arguments_json: args,
+                session_id: SessionId::initial(),
+                branch_id: BranchId::initial(),
+                turn_id: TurnId::initial(),
+                binding,
+                granted_capabilities: caps,
+            })
+            .await
+            .expect_err(&format!("case `{label}` MUST fail closed"));
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "case `{label}` expected CapabilityDenied, got {err:?}"
+        );
+        assert_eq!(
+            last_err.lock().unwrap().as_deref(),
+            Some(expected_reply),
+            "case `{label}` unexpected HostReply::Error"
+        );
+        assert_eq!(
+            proxy.total_calls(),
+            0,
+            "case `{label}` MUST NEVER reach HostCapProxy!"
+        );
+    }
+
+    // Positive controls: matching subpath, non-nested file with allow_subdirectories: false,
+    // exact max_bytes == limit, case-insensitive extension match, and subpath fs_list all succeed!
+    let scoped_docs_cap = vec![CapabilitySpec::FsRead {
+        root_handle: ws_root,
+        subpath: Some(RelativeResourcePath::parse("docs").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(64),
+            allow_list_dir: true,
+            allow_subdirectories: false,
+            allowed_extensions: vec![".MD".into()],
+        },
+    }];
+
+    let read_ok = client
+        .invoke_tool(ToolInvocation {
+            logical_call_id: LogicalCallId::new(200),
+            tool_id: "direct_host_call".into(),
+            arguments_json: serde_json::json!({
+                "op": "fs_read",
+                "root_handle": "workspace-root",
+                "path": "docs/guide.md",
+                "max_bytes": 64,
+            }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: Some(test_binding(200, 1, 1, 1)),
+            granted_capabilities: scoped_docs_cap.clone(),
+        })
+        .await
+        .expect("authorized docs/guide.md read must succeed");
+    assert_eq!(read_ok.content_blocks, vec![ContentBlock::Text { text: "guide".into() }]);
+
+    let list_ok = client
+        .invoke_tool(ToolInvocation {
+            logical_call_id: LogicalCallId::new(201),
+            tool_id: "direct_host_call".into(),
+            arguments_json: serde_json::json!({
+                "op": "fs_list",
+                "root_handle": "workspace-root",
+                "path": "docs",
+            }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: Some(test_binding(201, 1, 1, 1)),
+            granted_capabilities: scoped_docs_cap,
+        })
+        .await
+        .expect("authorized docs fs_list must succeed");
+    assert_eq!(list_ok.content_blocks, vec![ContentBlock::Text { text: "entries=1".into() }]);
+    assert_eq!(proxy.total_calls(), 2);
+
+    client.shutdown();
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn test_7c_c1_orphan_or_unregistered_parent_host_call_fails_closed_before_host_cap_proxy() {
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines::default();
+    let epoch = ConnectionEpoch::new(704);
+
+    let (host_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+
+    // Raw malicious plugin attempts a HostCall while serving `tool.list` (an Open stream with
+    // NO entry in `RpcToolClient.active_invocations`!).
+    let peer_limits = limits.clone();
+    let peer_task = tokio::spawn(async move {
+        let _ =
+            perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                .await;
+        let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+            .await
+            .unwrap()
+            .unwrap();
+        let parent_id = open_env.request_id;
+
+        let illicit_cb = Envelope {
+            connection_epoch: epoch.as_u64(),
+            request_id: 2,
+            parent_request_id: parent_id,
+            stream_id: 2,
+            sequence: 0,
+            body: Some(Body::HostCall(proto::HostCall {
+                op_kind: WireHostOpKind::FsRead as i32,
+                callback_depth: 1,
+                payload: Some(host_call::Payload::FsRead(proto::HostFsReadRequest {
+                    root_handle: "workspace-root".into(),
+                    relative_path: "README.md".into(),
+                    offset: 0,
+                    max_bytes: 32,
+                    lease_epoch: 1,
+                    policy_epoch: 1,
+                    capability_epoch: 1,
+                })),
+            })),
+        };
+        write_frame(&mut peer_w, &illicit_cb, peer_limits.max_frame_bytes)
+            .await
+            .expect("send illicit HostCall");
+
+        let (reply_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+            .await
+            .expect("read HostReply")
+            .expect("HostReply frame");
+
+        // Finish tool.list cleanly afterward.
+        let fin = Envelope {
+            connection_epoch: epoch.as_u64(),
+            request_id: parent_id,
+            parent_request_id: 0,
+            stream_id: parent_id,
+            sequence: 0,
+            body: Some(Body::Finish(proto::Finish {
+                payload: Some(finish::Payload::ToolList(proto::ToolListResponse {
+                    tools: Vec::new(),
+                })),
+            })),
+        };
+        let _ = write_frame(&mut peer_w, &fin, peer_limits.max_frame_bytes).await;
+        reply_env
+    });
+
+    let proxy = Arc::new(RecordingEpochHostCapProxy::new("workspace-root", 1, 1, 1));
+    let client = RpcToolClient::connect(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        proxy.clone(),
+        limits,
+        deadlines,
+    )
+    .await
+    .expect("connect");
+
+    let tools = client.list_tools().await.expect("list_tools finishes");
+    assert!(tools.is_empty());
+
+    let reply_env = tokio::time::timeout(Duration::from_secs(2), peer_task)
+        .await
+        .expect("peer finishes")
+        .expect("peer ok");
+    match reply_env.body {
+        Some(Body::HostReply(proto::HostReply {
+            result: Some(host_reply::Result::Error(err)),
+        })) => {
+            assert_eq!(err.code, WireFaultCode::CapabilityDenied as i32);
+            assert_eq!(err.message, "unknown or completed parent invocation");
+        }
+        other => panic!("expected CapabilityDenied HostReply::Error, got {other:?}"),
+    }
+    assert_eq!(
+        proxy.total_calls(),
+        0,
+        "HostCall for non-invocation parent MUST NEVER reach HostCapProxy!"
+    );
+
+    client.shutdown();
+}
+
+// ============================================================================
+// TEST 8 (T1-M5): Cancellation-Safe `send_data` & Clean `InvocationHandle::drop`
+// ============================================================================
+
+#[tokio::test]
+async fn test_8a_m5_cancelled_send_data_does_not_leak_pending_count_or_stall_finish() {
+    let limits = WireLimits {
+        max_frame_bytes: 8 * 1024,
+        initial_stream_window_bytes: 64 * 1024,
+        max_outstanding_bytes: 64 * 1024,
+        data_queue_capacity: 1, // Single slot so frame #2 blocks on `data_tx.reserve()`!
+        control_queue_capacity: 16,
+        stream_rx_queue_capacity: 16,
+        ..WireLimits::default()
+    };
+    let deadlines = WireDeadlines {
+        handshake_deadline: Duration::from_secs(2),
+        write_deadline: Duration::from_millis(500),
+        invocation_deadline: Duration::from_secs(5),
+        callback_deadline: Duration::from_secs(2),
+        cancel_deadline: Duration::from_secs(2),
+    };
+    let epoch = ConnectionEpoch::new(801);
+
+    // Small 256-byte duplex buffer: pausing reads on the host stalls the plugin writer
+    // on frame #0 (512B), fills the 1-slot `data_tx` queue with frame #1, and forces
+    // frame #2's `send_data` future to suspend while awaiting outbound queue capacity!
+    let (host_stream, plugin_stream) = tokio::io::duplex(256);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let plugin_limits = limits.clone();
+    let plugin_deadlines = deadlines.clone();
+    let plugin_task = tokio::spawn(async move {
+        let plugin = RpcEndpoint::accept_plugin(
+            plugin_r,
+            plugin_w,
+            epoch,
+            plugin_handshake(&plugin_limits),
+            plugin_limits,
+            plugin_deadlines,
+        )
+        .await
+        .expect("plugin accept");
+
+        let mut inv_rx = plugin.take_incoming_invocations().unwrap();
+        let inv = inv_rx.recv().await.expect("inbound Open");
+
+        // Wait until host confirms stream is open; then fill writer + 1-slot `data_tx`.
+        let _ = ready_rx.await;
+
+        // Frame 0: picked up by writer and stalls in the 256-byte duplex pipe!
+        inv.send_data(proto::Data {
+            payload: Some(data::Payload::Chunk(vec![0x11; 512])),
+        })
+        .await
+        .expect("frame 0 enqueued");
+
+        // Give writer a brief moment to pull frame 0 out of `data_rx`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Frame 1: occupies the single capacity-1 slot in `data_tx`!
+        inv.send_data(proto::Data {
+            payload: Some(data::Payload::Chunk(vec![0x22; 512])),
+        })
+        .await
+        .expect("frame 1 fills data_tx");
+
+        // Frame 2: MUST suspend in `data_tx.reserve()` and then get DROPPED/cancelled by `select!`!
+        let was_cancelled = tokio::select! {
+            res = inv.send_data(proto::Data {
+                payload: Some(data::Payload::Chunk(vec![0x33; 512])),
+            }) => {
+                panic!("frame 2 should have blocked on full data_tx, instead got {res:?}");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(35)) => true,
+        };
+        assert!(was_cancelled);
+
+        // Tell host to resume reading now that frame 2's `send_data` future was dropped!
+        let _ = resume_tx.send(());
+
+        // Subsequent send_data MUST carry contiguous seq=2 (no gap!) and succeed.
+        inv.send_data(proto::Data {
+            payload: Some(data::Payload::Chunk(vec![0x44; 64])),
+        })
+        .await
+        .expect("post-cancel frame 3 must succeed");
+
+        // `finish()` MUST NOT stall waiting on a leaked `pending_data_in_queue`!
+        let fin_start = Instant::now();
+        inv.finish(proto::Finish {
+            payload: Some(finish::Payload::RawPayload(b"clean-finish".to_vec())),
+        })
+        .await
+        .expect("finish() MUST NOT stall after cancelled send_data");
+        assert!(
+            fin_start.elapsed() < Duration::from_millis(400),
+            "finish() stalled: {:?}",
+            fin_start.elapsed()
+        );
+        plugin
+    });
+
+    // Raw host peer holds off reading from `host_r` until the plugin cancels frame #2,
+    // creating deterministic backpressure on the plugin's `data_tx` channel.
+    let mut raw_host_r = host_r;
+    let mut raw_host_w = host_w;
+
+    let host_hello = Envelope {
+        connection_epoch: epoch.as_u64(),
+        request_id: 0,
+        parent_request_id: 0,
+        stream_id: 0,
+        sequence: 0,
+        body: Some(Body::Hello(proto::Hello {
+            info: Some(host_handshake(&limits)),
+        })),
+    };
+    let (w_res, r_res) = tokio::join!(
+        write_frame(&mut raw_host_w, &host_hello, limits.max_frame_bytes),
+        read_frame(&mut raw_host_r, limits.max_frame_bytes),
+    );
+    w_res.expect("host hello write");
+    r_res.expect("host hello read").expect("plugin hello");
+
+    let open_env = Envelope {
+        connection_epoch: epoch.as_u64(),
+        request_id: 1,
+        parent_request_id: 0,
+        stream_id: 1,
+        sequence: 0,
+        body: Some(Body::Open(open_tool_list(limits.initial_stream_window_bytes))),
+    };
+    write_frame(&mut raw_host_w, &open_env, limits.max_frame_bytes)
+        .await
+        .expect("write Open");
+    let _ = ready_tx.send(());
+
+    // Deliberately do NOT read from `raw_host_r` until plugin has cancelled frame #2!
+    resume_rx.await.expect("plugin finished cancelling frame 2");
+
+    // Now drain all frames and verify exact contiguous sequences 0, 1, 2 (Data) and 3 (Finish)!
+    let mut observed_data_bytes = Vec::new();
+    let mut observed_seqs = Vec::new();
+    let mut finish_seq = None;
+    let mut finish_payload = None;
+
+    while let Some((env, _)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_frame(&mut raw_host_r, limits.max_frame_bytes),
+    )
+    .await
+    .expect("read frame promptly")
+    .expect("valid frame")
+    {
+        match env.body {
+            Some(Body::Data(proto::Data {
+                payload: Some(data::Payload::Chunk(bytes)),
+            })) => {
+                observed_seqs.push(env.sequence);
+                observed_data_bytes.push((bytes[0], bytes.len()));
+            }
+            Some(Body::Finish(proto::Finish {
+                payload: Some(finish::Payload::RawPayload(bytes)),
+            })) => {
+                finish_seq = Some(env.sequence);
+                finish_payload = Some(bytes);
+                break;
+            }
+            other => panic!("unexpected frame after cancelled send_data: {other:?}"),
+        }
+    }
+
+    assert_eq!(observed_seqs, vec![0, 1, 2], "sequence numbers must be strictly contiguous");
+    assert_eq!(
+        observed_data_bytes,
+        vec![(0x11, 512), (0x22, 512), (0x44, 64)],
+        "cancelled frame 0x33 must never be transmitted"
+    );
+    assert_eq!(finish_seq, Some(3), "Finish sequence must immediately follow last Data");
+    assert_eq!(finish_payload, Some(b"clean-finish".to_vec()));
+
+    let plugin = tokio::time::timeout(Duration::from_secs(2), plugin_task)
+        .await
+        .expect("plugin task completed")
+        .expect("plugin task ok");
+    assert!(!plugin.is_closed(), "plugin endpoint must remain healthy");
+    plugin.shutdown();
+}
+
+#[tokio::test]
+async fn test_8b_m5_dropping_unfinished_invocation_handle_keeps_sibling_stream_healthy() {
+    // Part A: Raw RpcEndpoint — Stream 1 is dropped unfinished while peer completely ignores Cancel
+    // for Stream 1; Stream 1's 150ms invocation_deadline watchdog MUST NOT fire or tear down
+    // healthy sibling Stream 2 (which completes after 300ms)!
+    {
+        let limits = WireLimits::default();
+        let deadlines = WireDeadlines {
+            handshake_deadline: Duration::from_secs(2),
+            write_deadline: Duration::from_secs(2),
+            invocation_deadline: Duration::from_millis(150),
+            callback_deadline: Duration::from_secs(2),
+            cancel_deadline: Duration::from_secs(2),
+        };
+        let epoch = ConnectionEpoch::new(802);
+
+        let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+        let plugin_limits = limits.clone();
+        let plugin_deadlines = WireDeadlines {
+            invocation_deadline: Duration::from_secs(5),
+            ..deadlines.clone()
+        };
+        let plugin_task = tokio::spawn(async move {
+            let plugin = RpcEndpoint::accept_plugin(
+                plugin_r,
+                plugin_w,
+                epoch,
+                plugin_handshake(&plugin_limits),
+                plugin_limits,
+                plugin_deadlines,
+            )
+            .await
+            .expect("plugin accept");
+            let mut inv_rx = plugin.take_incoming_invocations().unwrap();
+
+            // Stream 1: hang silently (even after receiving Cancel) until test ends.
+            let inv1 = inv_rx.recv().await.expect("inv1");
+            let inv1_cancelled_task = tokio::spawn(async move {
+                inv1.cancelled().await;
+                // Deliberately ignore Cancel and never send Finish/Fault; keep inv1 alive!
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(inv1);
+            });
+
+            // Stream 2 (opened before drop) finishes cleanly, AND Stream 3 (opened AFTER
+            // Stream 1's 150ms watchdog window elapsed) finishes cleanly too!
+            let inv2 = inv_rx.recv().await.expect("inv2");
+            let inv2_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                inv2.finish(proto::Finish {
+                    payload: Some(finish::Payload::RawPayload(b"sibling-2-ok".to_vec())),
+                })
+                .await
+                .expect("inv2 finish");
+            });
+
+            let inv3 = inv_rx.recv().await.expect("inv3");
+            inv3.finish(proto::Finish {
+                payload: Some(finish::Payload::RawPayload(b"sibling-3-ok".to_vec())),
+            })
+            .await
+            .expect("inv3 finish");
+
+            let _ = inv2_task.await;
+            inv1_cancelled_task.abort();
+            plugin
+        });
+
+        let endpoint = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines,
+        )
+        .await
+        .expect("host connect");
+
+        let h1 = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .expect("open h1");
+        let h2 = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .expect("open h2");
+
+        // Drop unfinished h1 BEFORE completion!
+        drop(h1);
+
+        // Sibling h2 completes cleanly!
+        let fin2 = h2
+            .wait_finish()
+            .await
+            .expect("sibling stream 2 MUST complete cleanly after dropping h1");
+        assert_eq!(
+            fin2.payload,
+            Some(finish::Payload::RawPayload(b"sibling-2-ok".to_vec()))
+        );
+
+        // Sleep past h1's original 150ms invocation_deadline to prove its watchdog was disarmed!
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !endpoint.is_closed(),
+            "connection MUST stay open after h1's original invocation_deadline elapsed"
+        );
+
+        // Open a 3rd invocation on the SAME multiplexed connection and verify it succeeds!
+        let h3 = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .expect("open h3 after h1 watchdog window");
+        let fin3 = h3.wait_finish().await.expect("h3 must succeed");
+        assert_eq!(
+            fin3.payload,
+            Some(finish::Payload::RawPayload(b"sibling-3-ok".to_vec()))
+        );
+
+        endpoint.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), plugin_task).await;
+    }
+
+    // Part B: Full RpcToolClient + RpcToolServer — Stream 1 actively emits Data + HostCall +
+    // CancelAck + non-fatal Fault while dropped unfinished; sibling Stream 2 and a follow-up
+    // Stream 3 on the SAME multiplexed RpcToolClient remain completely healthy!
+    {
+        struct SlowStreamingTool;
+        #[async_trait]
+        impl Tool for SlowStreamingTool {
+            fn descriptor(&self) -> ToolDescriptor {
+                ToolDescriptor {
+                    tool_id: "slow_stream".into(),
+                    description: "Emits progress and waits".into(),
+                    input_schema_json: serde_json::json!({"type": "object"}),
+                    scheduling_class: SchedulingClass::Read,
+                    conflict_footprint: None,
+                    approval_severity: ApprovalSeverity::Low,
+                    speculation_class: SpeculationClass::None,
+                    mount_mode: MountMode::TopLevel,
+                    required_capabilities: Vec::new(),
+                }
+            }
+
+            async fn execute(
+                &self,
+                invocation: ToolInvocation,
+                ctx: ToolExecutionContext,
+            ) -> Result<ToolOutput, SdkError> {
+                let label = invocation.arguments_json["label"]
+                    .as_str()
+                    .unwrap_or("x")
+                    .to_owned();
+                let wait_ms = invocation.arguments_json["wait_ms"].as_u64().unwrap_or(50);
+                for i in 0..3u64 {
+                    let _ = ctx
+                        .progress
+                        .emit_with_chunk(
+                            format!("{label}-p{i}"),
+                            Some(i + 1),
+                            Some(3),
+                            vec![0xAA; 64],
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(wait_ms / 3)).await;
+                }
+                Ok(ToolOutput::text(format!("done:{label}")))
+            }
+        }
+
+        let limits = WireLimits::default();
+        let deadlines = WireDeadlines {
+            invocation_deadline: Duration::from_millis(400),
+            ..WireDeadlines::default()
+        };
+        let epoch = ConnectionEpoch::new(803);
+
+        let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+        let server = RpcToolServer::new(plugin_handshake(&limits))
+            .with_tool(Arc::new(SlowStreamingTool))
+            .with_limits(limits.clone())
+            .with_deadlines(deadlines.clone());
+        let server_task = tokio::spawn(async move { server.serve(plugin_r, plugin_w, epoch).await });
+
+        let proxy = Arc::new(RecordingEpochHostCapProxy::new("workspace-root", 1, 1, 1));
+        let client = RpcToolClient::connect(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            proxy,
+            limits,
+            deadlines,
+        )
+        .await
+        .expect("connect");
+
+        let make_inv = |id: u64, label: &str, wait_ms: u64| ToolInvocation {
+            logical_call_id: LogicalCallId::new(id),
+            tool_id: "slow_stream".into(),
+            arguments_json: serde_json::json!({"label": label, "wait_ms": wait_ms}),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: Some(test_binding(id, 1, 1, 1)),
+            granted_capabilities: Vec::new(),
+        };
+
+        let mut s1 = client
+            .invoke_tool_streaming(make_inv(1, "dropped", 300))
+            .await
+            .expect("open s1");
+        let s2 = client
+            .invoke_tool_streaming(make_inv(2, "sibling", 150))
+            .await
+            .expect("open s2");
+
+        // Receive 1 progress event from s1, then drop unfinished s1 mid-stream!
+        match s1.next_event().await {
+            Some(ToolStreamEvent::Progress { .. }) => {}
+            other => panic!("expected first progress from s1, got {other:?}"),
+        }
+        drop(s1);
+
+        // Sibling s2 MUST complete cleanly even as s1 emits CancelAck + Fault + in-flight Data!
+        let out2 = s2
+            .wait_output()
+            .await
+            .expect("sibling stream s2 MUST stay healthy after s1 drop");
+        assert_eq!(
+            out2.content_blocks,
+            vec![ContentBlock::Text {
+                text: "done:sibling".into()
+            }]
+        );
+
+        // Follow-up invocation s3 on the same client MUST also succeed cleanly,
+        // and unread outstanding bytes must drain back to 0!
+        let out3 = client
+            .invoke_tool(make_inv(3, "followup", 30))
+            .await
+            .expect("follow-up s3 must succeed");
+        assert_eq!(
+            out3.content_blocks,
+            vec![ContentBlock::Text {
+                text: "done:followup".into()
+            }]
+        );
+        assert!(!client.endpoint().is_closed());
+        assert_eq!(client.endpoint().outstanding_bytes(), 0);
+
+        client.shutdown();
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    // Part C: In-flight HostCall arriving for a dropped unfinished ToolInvocationStream
+    // MUST fail closed (0 HostCapProxy calls!) AND keep the sibling stream completely healthy!
+    {
+        let limits = WireLimits::default();
+        let deadlines = WireDeadlines::default();
+        let epoch = ConnectionEpoch::new(804);
+
+        let (host_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer_limits = limits.clone();
+        let peer_task = tokio::spawn(async move {
+            let _ = perform_raw_peer_handshake(
+                &mut peer_r,
+                &mut peer_w,
+                epoch.as_u64(),
+                &peer_limits,
+            )
+            .await;
+
+            // Read Open #1 and Open #2.
+            let (open1, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+            let (open2, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Wait until host drops stream #1's handle, then send an in-flight HostCall for #1!
+            let _ = dropped_rx.await;
+
+            // Drain Cancel for stream #1 first (sent by InvocationHandle::drop).
+            let (cancel_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cancel_env.request_id, open1.request_id);
+            assert!(matches!(cancel_env.body, Some(Body::Cancel(_))));
+
+            // Simulate an in-flight HostCall from stream #1 crossing Cancel on the wire!
+            let inflight_cb = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: 2,
+                parent_request_id: open1.request_id,
+                stream_id: 2,
+                sequence: 0,
+                body: Some(Body::HostCall(proto::HostCall {
+                    op_kind: WireHostOpKind::FsRead as i32,
+                    callback_depth: 1,
+                    payload: Some(host_call::Payload::FsRead(proto::HostFsReadRequest {
+                        root_handle: "workspace-root".into(),
+                        relative_path: "README.md".into(),
+                        offset: 0,
+                        max_bytes: 32,
+                        lease_epoch: 1,
+                        policy_epoch: 1,
+                        capability_epoch: 1,
+                    })),
+                })),
+            };
+            write_frame(&mut peer_w, &inflight_cb, peer_limits.max_frame_bytes)
+                .await
+                .unwrap();
+
+            let (reply_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Complete sibling stream #2 cleanly with ToolResult!
+            let fin2 = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: open2.request_id,
+                parent_request_id: 0,
+                stream_id: open2.request_id,
+                sequence: 0,
+                body: Some(Body::Finish(proto::Finish {
+                    payload: Some(finish::Payload::ToolResult(proto::ToolResult {
+                        logical_call_id: 2,
+                        is_error: false,
+                        content_blocks_json: serde_json::to_string(&vec![ContentBlock::Text {
+                            text: "sibling-survived-inflight-hostcall".into(),
+                        }])
+                        .unwrap(),
+                        details_json: "null".into(),
+                        artifacts_json: "[]".into(),
+                    })),
+                })),
+            };
+            write_frame(&mut peer_w, &fin2, peer_limits.max_frame_bytes)
+                .await
+                .unwrap();
+            (reply_env, peer_r, peer_w)
+        });
+
+        let proxy = Arc::new(RecordingEpochHostCapProxy::new("workspace-root", 1, 1, 1));
+        let client = RpcToolClient::connect(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            proxy.clone(),
+            limits,
+            deadlines,
+        )
+        .await
+        .expect("connect");
+
+        let grant = vec![CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: Some(64),
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        }];
+        let s1 = client
+            .invoke_tool_streaming(ToolInvocation {
+                logical_call_id: LogicalCallId::new(1),
+                tool_id: "direct_host_call".into(),
+                arguments_json: serde_json::json!({}),
+                session_id: SessionId::initial(),
+                branch_id: BranchId::initial(),
+                turn_id: TurnId::initial(),
+                binding: Some(test_binding(1, 1, 1, 1)),
+                granted_capabilities: grant.clone(),
+            })
+            .await
+            .expect("open s1");
+        let s2 = client
+            .invoke_tool_streaming(ToolInvocation {
+                logical_call_id: LogicalCallId::new(2),
+                tool_id: "direct_host_call".into(),
+                arguments_json: serde_json::json!({}),
+                session_id: SessionId::initial(),
+                branch_id: BranchId::initial(),
+                turn_id: TurnId::initial(),
+                binding: Some(test_binding(2, 1, 1, 1)),
+                granted_capabilities: grant,
+            })
+            .await
+            .expect("open s2");
+
+        // Drop unfinished s1 BEFORE completion, then notify peer to emit in-flight HostCall!
+        drop(s1);
+        let _ = dropped_tx.send(());
+
+        let out2 = s2
+            .wait_output()
+            .await
+            .expect("sibling stream s2 MUST survive dropped s1's in-flight HostCall");
+        assert_eq!(
+            out2.content_blocks,
+            vec![ContentBlock::Text {
+                text: "sibling-survived-inflight-hostcall".into()
+            }]
+        );
+
+        let (reply_env, _peer_r, _peer_w) = tokio::time::timeout(Duration::from_secs(2), peer_task)
+            .await
+            .expect("peer finishes")
+            .expect("peer ok");
+        match reply_env.body {
+            Some(Body::HostReply(proto::HostReply {
+                result: Some(host_reply::Result::Error(err)),
+            })) => {
+                assert_eq!(err.code, WireFaultCode::CapabilityDenied as i32);
+            }
+            other => panic!("expected CapabilityDenied HostReply for dropped stream, got {other:?}"),
+        }
+        assert_eq!(
+            proxy.total_calls(),
+            0,
+            "HostCall for dropped stream MUST NEVER reach HostCapProxy!"
+        );
+        assert!(
+            !client.endpoint().is_closed(),
+            "connection must stay open after dropped stream's in-flight HostCall, close_reason={:?}",
+            client.endpoint().close_reason()
+        );
+
+        client.shutdown();
+    }
 }

@@ -13,7 +13,7 @@ use crate::traits::{
 };
 use async_trait::async_trait;
 use oms_contracts::{
-    CapabilityEpoch, ConnectionEpoch, ContractSlot, LeaseEpoch, LogicalCallId, PolicyEpoch,
+    AuthorizationBinding, CapabilitySpec, ConnectionEpoch, ContractSlot, LogicalCallId,
     RelativeResourcePath, ResourceHandleId, ToolDescriptor, ToolInvocation, ToolOutput,
     ToolProgressUpdate, TrustClass, RPC_PROTOCOL_VERSION, RPC_PROTOCOL_WIRE_VERSION,
 };
@@ -29,7 +29,7 @@ use oms_wire::{
     WireError, WireLimits,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Construct a validated [`HandshakeInfo`] populated from module metadata and [`WireLimits`].
@@ -398,9 +398,43 @@ pub enum ToolStreamEvent {
     Terminal(Result<ToolOutput, SdkError>),
 }
 
+/// Host-owned authorization context recorded for an in-flight RPC invocation.
+///
+/// Stored strictly on the host side keyed by wire `request_id` so untrusted plugins
+/// can NEVER forge fencing epochs or bypass `granted_capabilities` via wire `HostCall` fields.
+#[derive(Debug, Clone)]
+struct ActiveInvocationAuth {
+    binding: Option<AuthorizationBinding>,
+    granted_capabilities: Vec<CapabilitySpec>,
+}
+
+/// RAII guard guaranteeing that an invocation's host-side authorization entry is
+/// removed from `active_invocations` on completion, cancellation, or drop.
+struct ActiveInvocationGuard {
+    active_invocations: Arc<Mutex<HashMap<u64, ActiveInvocationAuth>>>,
+    request_id: u64,
+}
+
+impl ActiveInvocationGuard {
+    fn remove_now(&self) {
+        let mut guard = self
+            .active_invocations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.request_id);
+    }
+}
+
+impl Drop for ActiveInvocationGuard {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
 /// Host-side streaming handle for an in-flight RPC tool invocation.
 pub struct ToolInvocationStream {
     handle: InvocationHandle,
+    auth_guard: ActiveInvocationGuard,
 }
 
 impl ToolInvocationStream {
@@ -416,13 +450,19 @@ impl ToolInvocationStream {
 
     /// Request priority cancellation bounded by `cancel_deadline`.
     pub async fn cancel(&self, reason: impl Into<String>) -> Result<CancelOutcome, WireError> {
+        // Immediately revoke host-side callback authorization when cancellation starts.
+        self.auth_guard.remove_now();
         self.handle.cancel(reason).await
     }
 
     /// Receive the next ordered progress event or the single terminal [`ToolOutput`] outcome.
     pub async fn next_event(&mut self) -> Option<ToolStreamEvent> {
         loop {
-            match self.handle.next_event().await? {
+            let Some(ev) = self.handle.next_event().await else {
+                self.auth_guard.remove_now();
+                return None;
+            };
+            match ev {
                 InvocationEvent::Data(data) => match data.payload {
                     Some(data::Payload::ToolProgress(tp)) => {
                         return Some(ToolStreamEvent::Progress {
@@ -439,6 +479,7 @@ impl ToolInvocationStream {
                     _ => continue,
                 },
                 InvocationEvent::Terminal(res) => {
+                    self.auth_guard.remove_now();
                     let mapped = match res {
                         Ok(fin) => match fin.payload {
                             Some(finish::Payload::ToolResult(wire_res)) => {
@@ -477,6 +518,7 @@ impl ToolInvocationStream {
 /// [`HostCapProxy`].
 pub struct RpcToolClient {
     endpoint: Arc<RpcEndpoint>,
+    active_invocations: Arc<Mutex<HashMap<u64, ActiveInvocationAuth>>>,
     callback_dispatcher: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -507,14 +549,19 @@ impl RpcToolClient {
             .await?,
         );
 
+        let active_invocations: Arc<Mutex<HashMap<u64, ActiveInvocationAuth>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
         let callback_dispatcher = endpoint.take_incoming_callbacks().map(|mut rx| {
             let callback_deadline = deadlines.callback_deadline;
+            let active_ref = Arc::clone(&active_invocations);
             tokio::spawn(async move {
                 while let Some(cb) = rx.recv().await {
                     let proxy = Arc::clone(&host_caps);
+                    let active_for_cb = Arc::clone(&active_ref);
                     // Spawn each HostCall concurrently so callbacks never block one another or the demux!
                     tokio::spawn(async move {
-                        dispatch_host_call(cb, proxy, callback_deadline).await;
+                        dispatch_host_call(cb, proxy, active_for_cb, callback_deadline).await;
                     });
                 }
             })
@@ -522,6 +569,7 @@ impl RpcToolClient {
 
         Ok(Self {
             endpoint,
+            active_invocations,
             callback_dispatcher,
         })
     }
@@ -593,22 +641,50 @@ impl RpcToolClient {
         &self,
         invocation: ToolInvocation,
     ) -> Result<ToolInvocationStream, SdkError> {
+        let auth = ActiveInvocationAuth {
+            binding: invocation.binding.clone(),
+            granted_capabilities: invocation.granted_capabilities.clone(),
+        };
         let open = open_tool_invoke(
             &invocation,
             self.endpoint.limits().initial_stream_window_bytes,
         )?;
-        let handle = self.endpoint.open_invocation(open)?;
-        Ok(ToolInvocationStream { handle })
+
+        // Hold `active_invocations` across `open_invocation` (synchronous O(1), no `.await`)
+        // so an immediate plugin `HostCall` can never race ahead of host authorization setup.
+        let handle = {
+            let mut active = self
+                .active_invocations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let handle = self.endpoint.open_invocation(open)?;
+            active.insert(handle.request_id(), auth);
+            handle
+        };
+
+        let auth_guard = ActiveInvocationGuard {
+            active_invocations: Arc::clone(&self.active_invocations),
+            request_id: handle.request_id(),
+        };
+        Ok(ToolInvocationStream { handle, auth_guard })
     }
 
     /// Cleanly shut down the RPC client connection.
     pub fn shutdown(&self) {
+        self.active_invocations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.endpoint.shutdown();
     }
 }
 
 impl Drop for RpcToolClient {
     fn drop(&mut self) {
+        self.active_invocations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.endpoint.shutdown();
         if let Some(handle) = self.callback_dispatcher.take() {
             handle.abort();
@@ -616,11 +692,187 @@ impl Drop for RpcToolClient {
     }
 }
 
+const SCRUBBED_STALE_EPOCH_MESSAGE: &str = "stale authorization epoch";
+
+fn sanitize_host_call_error(err: &SdkError) -> (WireFaultCode, String) {
+    if matches!(err, SdkError::StaleEpoch(_)) {
+        return (
+            WireFaultCode::CapabilityDenied,
+            SCRUBBED_STALE_EPOCH_MESSAGE.to_owned(),
+        );
+    }
+    let msg = err.to_string();
+    if !matches!(err, SdkError::NotFound(_) | SdkError::InvalidArgument(_)) {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("epoch fence")
+            || lower.contains("epoch mismatch")
+            || lower.contains("lease_epoch")
+            || lower.contains("policy_epoch")
+            || lower.contains("capability_epoch")
+            || lower.contains("stale epoch")
+            || lower.contains("stale_epoch")
+        {
+            return (
+                WireFaultCode::CapabilityDenied,
+                SCRUBBED_STALE_EPOCH_MESSAGE.to_owned(),
+            );
+        }
+    }
+    (err.to_wire_fault_code(), msg)
+}
+
+fn relative_path_within_prefix<'a>(
+    subpath: Option<&RelativeResourcePath>,
+    req_path: &'a RelativeResourcePath,
+) -> Option<&'a str> {
+    match subpath {
+        None => Some(req_path.as_str()),
+        Some(prefix) if prefix.is_root() => Some(req_path.as_str()),
+        Some(prefix) => {
+            let req = req_path.as_str();
+            let pref = prefix.as_str();
+            if req == pref {
+                Some("")
+            } else {
+                req.strip_prefix(pref)
+                    .and_then(|rest| rest.strip_prefix('/'))
+            }
+        }
+    }
+}
+
+fn matches_allowed_extension(path: &RelativeResourcePath, allowed_extensions: &[String]) -> bool {
+    if allowed_extensions.is_empty() {
+        return true;
+    }
+    let file_name = path.as_str().rsplit('/').next().unwrap_or("");
+    let Some(ext) = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    if ext.is_empty() {
+        return false;
+    }
+    allowed_extensions.iter().any(|allowed| {
+        let normalized = allowed.strip_prefix('.').unwrap_or(allowed.as_str());
+        !normalized.is_empty() && ext.eq_ignore_ascii_case(normalized)
+    })
+}
+
+fn authorize_fs_read(
+    granted_capabilities: &[CapabilitySpec],
+    req_root: &ResourceHandleId,
+    req_path: &RelativeResourcePath,
+    req_max_bytes: u32,
+) -> Option<u32> {
+    for cap in granted_capabilities {
+        let CapabilitySpec::FsRead {
+            root_handle,
+            subpath,
+            constraints,
+        } = cap
+        else {
+            continue;
+        };
+
+        if root_handle != req_root {
+            continue;
+        }
+
+        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
+            continue;
+        };
+
+        if !constraints.allow_subdirectories && rel_below.contains('/') {
+            continue;
+        }
+
+        if !matches_allowed_extension(req_path, &constraints.allowed_extensions) {
+            continue;
+        }
+
+        if let Some(limit) = constraints.max_read_bytes {
+            // Reject over-budget reads AND zero-byte requests (which downstream proxies
+            // may treat as unlimited) before ever touching `HostCapProxy`.
+            if req_max_bytes == 0 || u64::from(req_max_bytes) > limit {
+                continue;
+            }
+        }
+
+        return Some(req_max_bytes);
+    }
+    None
+}
+
+fn authorize_fs_list(
+    granted_capabilities: &[CapabilitySpec],
+    req_root: &ResourceHandleId,
+    req_path: &RelativeResourcePath,
+) -> bool {
+    for cap in granted_capabilities {
+        let CapabilitySpec::FsRead {
+            root_handle,
+            subpath,
+            constraints,
+        } = cap
+        else {
+            continue;
+        };
+
+        if root_handle != req_root {
+            continue;
+        }
+
+        if !constraints.allow_list_dir {
+            continue;
+        }
+
+        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
+            continue;
+        };
+
+        if !constraints.allow_subdirectories && !rel_below.is_empty() {
+            continue;
+        }
+
+        return true;
+    }
+    false
+}
+
 async fn dispatch_host_call(
     cb: IncomingHostCall,
     host_caps: Arc<dyn HostCapProxy>,
+    active_invocations: Arc<Mutex<HashMap<u64, ActiveInvocationAuth>>>,
     callback_deadline: std::time::Duration,
 ) {
+    // 1. Fail closed on orphan, post-completion, or cancelled parent invocations.
+    let auth = if !cb.is_parent_active() {
+        None
+    } else {
+        let guard = active_invocations.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&cb.parent_request_id()).cloned()
+    };
+    let Some(auth) = auth else {
+        let _ = cb.reply_error(
+            WireFaultCode::CapabilityDenied,
+            "unknown or completed parent invocation",
+        );
+        return;
+    };
+
+    // 2. Authoritative Host Binding Override:
+    //    Require a host-owned AuthorizationBinding and NEVER trust untrusted wire epochs.
+    let Some(ref binding) = auth.binding else {
+        let _ = cb.reply_error(
+            WireFaultCode::CapabilityDenied,
+            "missing host authorization binding",
+        );
+        return;
+    };
+
     match cb.call().payload.clone() {
         Some(host_call::Payload::FsRead(wire_req)) => {
             let root_handle = match ResourceHandleId::new(wire_req.root_handle) {
@@ -638,14 +890,28 @@ async fn dispatch_host_call(
                 }
             };
 
+            // 3. Explicit granted_capabilities containment check BEFORE calling host_caps.
+            let Some(authorized_max_bytes) = authorize_fs_read(
+                &auth.granted_capabilities,
+                &root_handle,
+                &relative_path,
+                wire_req.max_bytes,
+            ) else {
+                let _ = cb.reply_error(
+                    WireFaultCode::CapabilityDenied,
+                    "capability denied by host grant",
+                );
+                return;
+            };
+
             let req = HostFsReadRequest {
                 root_handle,
                 relative_path,
                 offset: wire_req.offset,
-                max_bytes: wire_req.max_bytes,
-                lease_epoch: LeaseEpoch::new(wire_req.lease_epoch),
-                policy_epoch: PolicyEpoch::new(wire_req.policy_epoch),
-                capability_epoch: CapabilityEpoch::new(wire_req.capability_epoch),
+                max_bytes: authorized_max_bytes,
+                lease_epoch: binding.lease_epoch,
+                policy_epoch: binding.policy_epoch,
+                capability_epoch: binding.capability_epoch,
             };
 
             match tokio::time::timeout(callback_deadline, host_caps.fs_read(req)).await {
@@ -657,7 +923,9 @@ async fn dispatch_host_call(
                     }));
                 }
                 Ok(Err(err)) => {
-                    let _ = cb.reply_error(err.to_wire_fault_code(), err.to_string());
+                    // 4. Scrub stale-epoch / epoch-fence errors to eliminate live-epoch oracle.
+                    let (code, message) = sanitize_host_call_error(&err);
+                    let _ = cb.reply_error(code, message);
                 }
                 Err(_) => {
                     let _ = cb.reply_error(
@@ -684,13 +952,22 @@ async fn dispatch_host_call(
                 }
             };
 
+            // 3. Explicit granted_capabilities containment check BEFORE calling host_caps.
+            if !authorize_fs_list(&auth.granted_capabilities, &root_handle, &relative_path) {
+                let _ = cb.reply_error(
+                    WireFaultCode::CapabilityDenied,
+                    "capability denied by host grant",
+                );
+                return;
+            }
+
             let req = HostFsListRequest {
                 root_handle,
                 relative_path,
                 max_entries: wire_req.max_entries,
-                lease_epoch: LeaseEpoch::new(wire_req.lease_epoch),
-                policy_epoch: PolicyEpoch::new(wire_req.policy_epoch),
-                capability_epoch: CapabilityEpoch::new(wire_req.capability_epoch),
+                lease_epoch: binding.lease_epoch,
+                policy_epoch: binding.policy_epoch,
+                capability_epoch: binding.capability_epoch,
             };
 
             match tokio::time::timeout(callback_deadline, host_caps.fs_list(req)).await {
@@ -709,7 +986,9 @@ async fn dispatch_host_call(
                     }));
                 }
                 Ok(Err(err)) => {
-                    let _ = cb.reply_error(err.to_wire_fault_code(), err.to_string());
+                    // 4. Scrub stale-epoch / epoch-fence errors to eliminate live-epoch oracle.
+                    let (code, message) = sanitize_host_call_error(&err);
+                    let _ = cb.reply_error(code, message);
                 }
                 Err(_) => {
                     let _ = cb.reply_error(
