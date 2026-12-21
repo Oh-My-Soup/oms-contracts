@@ -12,7 +12,7 @@ pub use error::SdkError;
 pub use rpc_tool::{default_handshake_info, RpcToolClient, RpcToolServer, ToolInvocationStream, ToolStreamEvent};
 pub use traits::{
     CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, HttpCredentialBroker, MemorySystem, Middleware,
-    NoopProgressSink, ProgressReporter, ProgressSink, Provider, SessionStore, Tool,
-    ToolExecutionContext, TrajectoryObserver, TrustedApprovalChannel,
+    HostFsReadRequest, HostFsReadResponse, HttpBrokerStreamResponse, HttpCredentialBroker,
+    MemorySystem, Middleware, NoopProgressSink, ProgressReporter, ProgressSink, Provider,
+    SessionStore, Tool, ToolExecutionContext, TrajectoryObserver, TrustedApprovalChannel,
 };

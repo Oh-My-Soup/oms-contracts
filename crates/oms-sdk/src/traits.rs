@@ -13,6 +13,7 @@ use oms_contracts::{
     TrajectoryEvent,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
@@ -367,6 +368,19 @@ pub trait HostCapProxy: Send + Sync {
     async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError>;
 }
 
+/// Streaming HTTP response returned by [`HttpCredentialBroker::execute_http_stream`].
+///
+/// Response status and headers are returned immediately once the upstream server responds,
+/// while body chunks arrive incrementally over [`Self::chunks`].
+#[derive(Debug)]
+pub struct HttpBrokerStreamResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub final_url: String,
+    pub redirect_count: u8,
+    pub chunks: mpsc::Receiver<Result<Vec<u8>, SdkError>>,
+}
+
 /// Host HTTP & Credential Broker boundary (RFC-0001 §4.3, R19, B5).
 ///
 /// Injects credentials from opaque [`oms_contracts::SecretHandleId`] at the transport
@@ -374,6 +388,29 @@ pub trait HostCapProxy: Send + Sync {
 #[async_trait]
 pub trait HttpCredentialBroker: Send + Sync {
     async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError>;
+
+    /// Execute an authorized HTTP request and stream response body chunks incrementally.
+    ///
+    /// Default implementation delegates to [`Self::execute_http`] for backwards compatibility
+    /// with buffered mock/RPC brokers; streaming-capable brokers override this to yield
+    /// chunks as they arrive over the wire.
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let resp = self.execute_http(req).await?;
+        let (tx, rx) = mpsc::channel(1);
+        if !resp.body.is_empty() {
+            let _ = tx.send(Ok(resp.body)).await;
+        }
+        Ok(HttpBrokerStreamResponse {
+            status: resp.status,
+            headers: resp.headers,
+            final_url: resp.final_url,
+            redirect_count: resp.redirect_count,
+            chunks: rx,
+        })
+    }
 }
 
 /// Trusted user approval UI channel strictly separated from ordinary Slot 6 frontends
