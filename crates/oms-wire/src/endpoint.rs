@@ -52,12 +52,28 @@ pub enum CancelOutcome {
     StreamAlreadyTerminated,
 }
 
+type CancelResultSlot = Option<Result<CancelOutcome, WireError>>;
+
+fn resolve_cancel_result(
+    tx: &watch::Sender<CancelResultSlot>,
+    result: Result<CancelOutcome, WireError>,
+) {
+    tx.send_if_modified(|slot| {
+        if slot.is_none() {
+            *slot = Some(result);
+            true
+        } else {
+            false
+        }
+    });
+}
+
 struct OutboundStreamState {
     next_expected_seq: u64,
     recv_window_remaining: usize,
     data_tx: Option<mpsc::Sender<(proto::Data, usize)>>,
     terminal_tx: Option<oneshot::Sender<Result<proto::Finish, WireError>>>,
-    cancel_ack_tx: Option<oneshot::Sender<proto::CancelAck>>,
+    cancel_result_tx: Arc<watch::Sender<CancelResultSlot>>,
     done_notify: Arc<Notify>,
     cancelled: bool,
 }
@@ -209,7 +225,7 @@ impl EndpointInner {
             if let Some(tx) = stream.terminal_tx.take() {
                 let _ = tx.send(Err(reason.clone()));
             }
-            drop(stream.cancel_ack_tx.take());
+            resolve_cancel_result(&stream.cancel_result_tx, Err(reason.clone()));
             stream.done_notify.notify_waiters();
         }
 
@@ -549,6 +565,8 @@ impl RpcEndpoint {
         let (data_tx, data_rx) =
             mpsc::channel(self.inner.limits.stream_rx_queue_capacity.max(1));
         let (terminal_tx, terminal_rx) = oneshot::channel();
+        let (cancel_result_tx, _) = watch::channel(None);
+        let cancel_result_tx = Arc::new(cancel_result_tx);
         let done_notify = Arc::new(Notify::new());
 
         let request_id = {
@@ -570,7 +588,7 @@ impl RpcEndpoint {
                     recv_window_remaining: effective_window as usize,
                     data_tx: Some(data_tx),
                     terminal_tx: Some(terminal_tx),
-                    cancel_ack_tx: None,
+                    cancel_result_tx,
                     done_notify: Arc::clone(&done_notify),
                     cancelled: false,
                 },
@@ -661,10 +679,14 @@ pub struct InvocationCancelHandle {
 impl InvocationCancelHandle {
     /// Request cancellation over the priority control channel and wait up to `cancel_deadline`.
     ///
+    /// Idempotent across cloned handles (`M21`): the first caller emits a single `Cancel` frame
+    /// and all concurrent or subsequent waiters share the same cancellation result channel so
+    /// every waiter observes the actual `CancelAck` (or terminal outcome/error).
+    ///
     /// If the peer ignores `Cancel` beyond `cancel_deadline`, triggers immediate local teardown
     /// (R17) so all open streams receive exactly one local terminal outcome.
     pub async fn cancel(&self, reason: impl Into<String>) -> Result<CancelOutcome, WireError> {
-        let (ack_rx, done_notify) = {
+        let (should_send_cancel, mut result_rx) = {
             let mut st = self.inner.lock_state();
             if let Some(ref closed) = st.closed {
                 return Err(closed.clone());
@@ -672,47 +694,40 @@ impl InvocationCancelHandle {
             let Some(stream) = st.outbound_streams.get_mut(&self.request_id) else {
                 return Ok(CancelOutcome::StreamAlreadyTerminated);
             };
+            let first_caller = !stream.cancelled;
             stream.cancelled = true;
-            let (tx, rx) = oneshot::channel();
-            stream.cancel_ack_tx = Some(tx);
-            (rx, Arc::clone(&stream.done_notify))
+            let rx = stream.cancel_result_tx.subscribe();
+            (first_caller, rx)
         };
 
-        let cancel_env = Envelope {
-            connection_epoch: self.inner.connection_epoch.as_u64(),
-            request_id: self.request_id,
-            parent_request_id: 0,
-            stream_id: self.request_id,
-            sequence: 0,
-            body: Some(Body::Cancel(proto::Cancel {
-                reason: reason.into(),
-            })),
-        };
-        self.inner.enqueue_control_nonblocking(cancel_env)?;
+        if should_send_cancel {
+            let cancel_env = Envelope {
+                connection_epoch: self.inner.connection_epoch.as_u64(),
+                request_id: self.request_id,
+                parent_request_id: 0,
+                stream_id: self.request_id,
+                sequence: 0,
+                body: Some(Body::Cancel(proto::Cancel {
+                    reason: reason.into(),
+                })),
+            };
+            self.inner.enqueue_control_nonblocking(cancel_env)?;
+        }
 
-        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
         let wait_fut = async {
-            tokio::select! {
-                res = ack_rx => {
-                    match res {
-                        Ok(ack) => {
-                            let proof = WireNonExecutionProof::try_from(ack.non_execution_proof)
-                                .unwrap_or(WireNonExecutionProof::None);
-                            Ok(CancelOutcome::Acknowledged {
-                                non_execution_proof: proof,
-                                detail: ack.detail,
-                            })
-                        }
-                        Err(_) => Ok(CancelOutcome::StreamAlreadyTerminated),
-                    }
+            loop {
+                if let Some(outcome) = result_rx.borrow_and_update().clone() {
+                    return outcome;
                 }
-                _ = done_notify.notified() => Ok(CancelOutcome::StreamAlreadyTerminated),
-                _ = shutdown_rx.changed() => {
+                if result_rx.changed().await.is_err() {
+                    if let Some(outcome) = result_rx.borrow().clone() {
+                        return outcome;
+                    }
                     let closed = self.inner.lock_state().closed.clone();
-                    match closed {
+                    return match closed {
                         Some(err) => Err(err),
                         None => Ok(CancelOutcome::StreamAlreadyTerminated),
-                    }
+                    };
                 }
             }
         };
@@ -863,18 +878,12 @@ impl Drop for InvocationHandle {
         // tearing down the local stream entry and releasing unread byte accounting.
         self.data_rx.close();
 
-        let send_cancel = {
+        let (send_cancel, removed_stream) = {
             let mut st = self.inner.lock_state();
             if st.closed.is_some() {
-                false
-            } else if let Some(mut stream) = st.outbound_streams.remove(&self.request_id) {
+                (false, None)
+            } else if let Some(stream) = st.outbound_streams.remove(&self.request_id) {
                 let should_cancel = !stream.cancelled;
-                drop(stream.data_tx.take());
-                drop(stream.terminal_tx.take());
-                drop(stream.cancel_ack_tx.take());
-                // Wake and disarm the per-stream R17 invocation deadline watchdog so
-                // dropping an unfinished handle never tears down healthy sibling streams.
-                stream.done_notify.notify_waiters();
 
                 // Retain bounded abandoned-stream state until the peer emits its single
                 // terminal Finish/Fault so in-flight Data/HostCall/CancelAck/Finish/Fault
@@ -897,11 +906,23 @@ impl Drop for InvocationHandle {
                         recv_window_remaining: stream.recv_window_remaining,
                     },
                 );
-                should_cancel
+                (should_cancel, Some(stream))
             } else {
-                false
+                (false, None)
             }
         };
+
+        if let Some(mut stream) = removed_stream {
+            drop(stream.data_tx.take());
+            drop(stream.terminal_tx.take());
+            resolve_cancel_result(
+                &stream.cancel_result_tx,
+                Ok(CancelOutcome::StreamAlreadyTerminated),
+            );
+            // Wake and disarm the per-stream R17 invocation deadline watchdog so
+            // dropping an unfinished handle never tears down healthy sibling streams.
+            stream.done_notify.notify_waiters();
+        }
 
         // Release any unread buffered byte accounting cleanly.
         while let Ok((_, charge)) = self.data_rx.try_recv() {
@@ -1960,7 +1981,10 @@ fn dispatch_frame(
                 if let Some(tx) = stream.terminal_tx.take() {
                     let _ = tx.send(Ok(finish));
                 }
-                drop(stream.cancel_ack_tx.take());
+                resolve_cancel_result(
+                    &stream.cancel_result_tx,
+                    Ok(CancelOutcome::StreamAlreadyTerminated),
+                );
                 stream.done_notify.notify_waiters();
             }
             true
@@ -1984,13 +2008,21 @@ fn dispatch_frame(
 
         Body::CancelAck(ack) => {
             let tx_opt = {
-                let mut st = inner.lock_state();
+                let st = inner.lock_state();
                 st.outbound_streams
-                    .get_mut(&request_id)
-                    .and_then(|s| s.cancel_ack_tx.take())
+                    .get(&request_id)
+                    .map(|s| Arc::clone(&s.cancel_result_tx))
             };
             if let Some(tx) = tx_opt {
-                let _ = tx.send(ack);
+                let proof = WireNonExecutionProof::try_from(ack.non_execution_proof)
+                    .unwrap_or(WireNonExecutionProof::None);
+                resolve_cancel_result(
+                    &tx,
+                    Ok(CancelOutcome::Acknowledged {
+                        non_execution_proof: proof,
+                        detail: ack.detail,
+                    }),
+                );
             }
             true
         }
@@ -2171,7 +2203,10 @@ fn dispatch_frame(
                 if let Some(tx) = stream.terminal_tx.take() {
                     let _ = tx.send(Err(err));
                 }
-                drop(stream.cancel_ack_tx.take());
+                resolve_cancel_result(
+                    &stream.cancel_result_tx,
+                    Ok(CancelOutcome::StreamAlreadyTerminated),
+                );
                 stream.done_notify.notify_waiters();
             } else if was_abandoned {
                 // Peer acknowledged cancellation / failed the already-dropped stream cleanly.

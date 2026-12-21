@@ -28,6 +28,10 @@ pub enum SdkError {
     #[error("cancelled: {0}")]
     Cancelled(String),
 
+    /// Operation exceeded its execution timeout or deadline (`M19`).
+    #[error("timed out: {0}")]
+    TimedOut(String),
+
     /// Storage optimistic concurrency CAS mismatch (`observed_rev != expected_rev`).
     #[error("storage fence conflict: {0}")]
     FenceConflict(String),
@@ -52,19 +56,21 @@ impl SdkError {
             Self::CapabilityDenied(_) | Self::StaleEpoch(_) => WireFaultCode::CapabilityDenied,
             Self::NotFound(_) => WireFaultCode::NotFound,
             Self::InvalidArgument(_) | Self::Contract(_) => WireFaultCode::InvalidArgument,
+            Self::Cancelled(_) => WireFaultCode::Cancelled,
+            Self::TimedOut(_) => WireFaultCode::DeadlineExceeded,
             Self::Wire(w) => w.to_fault_code(),
-            Self::Cancelled(_) | Self::FenceConflict(_) | Self::Internal(_) => {
-                WireFaultCode::InternalError
-            }
+            Self::FenceConflict(_) | Self::Internal(_) => WireFaultCode::InternalError,
         }
     }
 
-    /// Reconstruct an [`SdkError`] from a remote `HostCallError` code + message.
+    /// Reconstruct an [`SdkError`] from a remote `HostCallError` or stream `Fault` code + message.
     pub fn from_wire_fault(code: WireFaultCode, message: String) -> Self {
         match code {
             WireFaultCode::CapabilityDenied => Self::CapabilityDenied(message),
             WireFaultCode::NotFound => Self::NotFound(message),
             WireFaultCode::InvalidArgument => Self::InvalidArgument(message),
+            WireFaultCode::Cancelled => Self::Cancelled(message),
+            WireFaultCode::DeadlineExceeded => Self::TimedOut(message),
             other => Self::Wire(WireError::RemoteFault {
                 code: other,
                 message,

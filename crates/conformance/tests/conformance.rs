@@ -20,15 +20,15 @@ use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, AuthorizationBinding, BlobRef, BranchId, CapabilityEpoch,
     CapabilitySpec, ConnectionEpoch, ContentBlock, ContentDigest, ContractError, ContractSlot,
-    DeliveryState, ExecutionContextScope, FsConstraints, InjectionReceipt, LeaseEpoch,
+    DeliveryState, EngineEvent, ExecutionContextScope, FsConstraints, InjectionReceipt, LeaseEpoch,
     LogicalCallId, ModuleId, ModuleManifest, MountMode, PolicyEpoch, PromptRegion,
-    RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
+    RelativeResourcePath, ResourceHandleId, RunId, SchedulingClass, SessionId, SpeculationClass,
     ToolDescriptor, ToolInvocation, ToolOutput, TrustClass, TurnId,
 };
 use oms_sdk::{
-    default_handshake_info, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, RpcToolClient, RpcToolServer, SdkError, Tool,
-    ToolExecutionContext, ToolStreamEvent,
+    default_handshake_info, CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest,
+    HostFsListResponse, HostFsReadRequest, HostFsReadResponse, RpcToolClient, RpcToolServer,
+    SdkError, Tool, ToolExecutionContext, ToolStreamEvent,
 };
 use oms_wire::proto::{
     self, data, envelope::Body, finish, host_call, host_reply, open, Envelope, WireApprovalSeverity,
@@ -3535,5 +3535,548 @@ async fn test_8b_m5_dropping_unfinished_invocation_handle_keeps_sibling_stream_h
         );
 
         client.shutdown();
+    }
+}
+
+// ============================================================================
+// TEST 9 (Astra 6.3 Remediations: H7, M7, H18, M19, M20, M21)
+// ============================================================================
+
+#[test]
+fn test_9a_h7_m7_engine_event_reasoning_delta_and_turn_failed_roundtrip() {
+    let reasoning = EngineEvent::AssistantReasoningDelta {
+        session_id: SessionId::new(7),
+        run_id: RunId::new(2),
+        turn_id: TurnId::new(5),
+        delta: "analyzing dependency graph".to_owned(),
+    };
+    let reasoning_json = serde_json::to_value(&reasoning).expect("serialize AssistantReasoningDelta");
+    assert_eq!(reasoning_json["event"], "assistant_reasoning_delta");
+    assert_eq!(reasoning_json["session_id"], 7);
+    assert_eq!(reasoning_json["run_id"], 2);
+    assert_eq!(reasoning_json["turn_id"], 5);
+    assert_eq!(reasoning_json["delta"], "analyzing dependency graph");
+    let decoded_reasoning: EngineEvent =
+        serde_json::from_value(reasoning_json).expect("deserialize AssistantReasoningDelta");
+    assert_eq!(decoded_reasoning, reasoning);
+
+    let failed = EngineEvent::TurnFailed {
+        session_id: SessionId::new(7),
+        run_id: RunId::new(2),
+        turn_id: TurnId::new(5),
+        code: "PROVIDER_ERROR".to_owned(),
+        message: "upstream 503".to_owned(),
+    };
+    let failed_json = serde_json::to_value(&failed).expect("serialize TurnFailed");
+    assert_eq!(failed_json["event"], "turn_failed");
+    assert_eq!(failed_json["session_id"], 7);
+    assert_eq!(failed_json["run_id"], 2);
+    assert_eq!(failed_json["turn_id"], 5);
+    assert_eq!(failed_json["code"], "PROVIDER_ERROR");
+    assert_eq!(failed_json["message"], "upstream 503");
+    let decoded_failed: EngineEvent =
+        serde_json::from_value(failed_json).expect("deserialize TurnFailed");
+    assert_eq!(decoded_failed, failed);
+}
+
+#[tokio::test]
+async fn test_9b_h18_cancel_signal_never_and_dropped_sender_stay_pending() {
+    // 1. `CancelSignal::never()` MUST report `false` and NEVER complete `cancelled().await`.
+    let mut never = CancelSignal::never();
+    let mut never_clone = never.clone();
+    assert!(!never.is_cancelled());
+    assert!(!never_clone.is_cancelled());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), never.cancelled())
+            .await
+            .is_err(),
+        "CancelSignal::never().cancelled() MUST stay pending forever"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), never_clone.cancelled())
+            .await
+            .is_err(),
+        "cloned CancelSignal::never().cancelled() MUST stay pending forever"
+    );
+
+    // 2. Dropping a `CancelSignal::channel()` sender while `false` MUST NOT spuriously cancel.
+    let (tx_drop, mut sig_drop) = CancelSignal::channel();
+    drop(tx_drop);
+    assert!(!sig_drop.is_cancelled());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), sig_drop.cancelled())
+            .await
+            .is_err(),
+        "dropped sender without setting true MUST NOT spuriously resolve cancelled()"
+    );
+
+    // 3. Setting `true` resolves all cloned receivers promptly, even if sender drops right after.
+    let (tx_live, mut sig_a) = CancelSignal::channel();
+    let mut sig_b = sig_a.clone();
+    tx_live.send_replace(false);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), sig_a.cancelled())
+            .await
+            .is_err(),
+        "sending false MUST NOT resolve cancelled()"
+    );
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        tx_live.send_replace(true);
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(sig_a.cancelled(), sig_b.cancelled());
+    })
+    .await
+    .expect("both receivers must resolve promptly when true is sent");
+    assert!(sig_a.is_cancelled());
+    assert!(sig_b.is_cancelled());
+
+    // 4. Already-cancelled channel whose sender was dropped still resolves immediately.
+    let (tx_pre, mut sig_pre) = CancelSignal::channel();
+    tx_pre.send_replace(true);
+    drop(tx_pre);
+    assert!(sig_pre.is_cancelled());
+    tokio::time::timeout(Duration::from_millis(50), sig_pre.cancelled())
+        .await
+        .expect("already-cancelled signal must resolve immediately");
+}
+
+#[tokio::test]
+async fn test_9c_m19_m20_sdk_error_cancelled_and_timed_out_rpc_roundtrip() {
+    // 1. Direct mapping invariants for `SdkError::Cancelled` (M20) & `SdkError::TimedOut` (M19).
+    let cancel_err = SdkError::Cancelled("user requested stop".into());
+    assert_eq!(cancel_err.to_wire_fault_code(), WireFaultCode::Cancelled);
+    assert_eq!(
+        SdkError::from_wire_fault(WireFaultCode::Cancelled, "user requested stop".into()),
+        SdkError::Cancelled("user requested stop".into())
+    );
+
+    let timeout_err = SdkError::TimedOut("wasm epoch deadline exceeded".into());
+    assert_eq!(
+        timeout_err.to_wire_fault_code(),
+        WireFaultCode::DeadlineExceeded
+    );
+    assert_eq!(
+        SdkError::from_wire_fault(
+            WireFaultCode::DeadlineExceeded,
+            "wasm epoch deadline exceeded".into()
+        ),
+        SdkError::TimedOut("wasm epoch deadline exceeded".into())
+    );
+
+    // 2. Wire framing roundtrip of `WireFaultCode::Cancelled` (wire number 15).
+    let cancel_fault = Envelope {
+        connection_epoch: 11,
+        request_id: 1,
+        parent_request_id: 0,
+        stream_id: 1,
+        sequence: 0,
+        body: Some(Body::Fault(proto::Fault {
+            code: WireFaultCode::Cancelled as i32,
+            message: "cancelled cleanly".into(),
+            fatal: false,
+        })),
+    };
+    let mut framed = Vec::new();
+    write_frame(&mut framed, &cancel_fault, 4096)
+        .await
+        .expect("encode Cancelled fault");
+    let mut cursor = Cursor::new(framed);
+    let (decoded, _) = read_frame(&mut cursor, 4096)
+        .await
+        .expect("decode Cancelled fault")
+        .expect("non-EOF");
+    assert_eq!(decoded, cancel_fault);
+
+    // 3. Full RPC roundtrip over `RpcToolServer` <-> `RpcToolClient`:
+    //    - Tool returning `SdkError::Cancelled` decodes as `SdkError::Cancelled` on host.
+    //    - Tool returning `SdkError::TimedOut` decodes as `SdkError::TimedOut` on host.
+    //    - Host-initiated mid-flight cancellation decodes terminal as `SdkError::Cancelled`.
+    struct ErrorModeTool;
+
+    #[async_trait]
+    impl Tool for ErrorModeTool {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                tool_id: "error_mode_tool".into(),
+                description: "Returns requested SdkError classification or blocks for cancel".into(),
+                input_schema_json: serde_json::json!({"type": "object"}),
+                scheduling_class: SchedulingClass::Read,
+                conflict_footprint: None,
+                approval_severity: ApprovalSeverity::Low,
+                speculation_class: SpeculationClass::None,
+                mount_mode: MountMode::TopLevel,
+                required_capabilities: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            invocation: ToolInvocation,
+            mut ctx: ToolExecutionContext,
+        ) -> Result<ToolOutput, SdkError> {
+            match invocation.arguments_json["mode"].as_str().unwrap_or("") {
+                "cancelled" => Err(SdkError::Cancelled("cooperative tool abort".into())),
+                "timed_out" => Err(SdkError::TimedOut("wasm wall-clock limit".into())),
+                "wait_cancel" => {
+                    ctx.progress.emit("running", None, None).await?;
+                    ctx.cancel.cancelled().await;
+                    Err(SdkError::Cancelled("host cancelled mid-flight".into()))
+                }
+                _ => Ok(ToolOutput::text("ok")),
+            }
+        }
+    }
+
+    let limits = WireLimits::default();
+    let deadlines = WireDeadlines::default();
+    let epoch = ConnectionEpoch::new(903);
+
+    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+    let server = RpcToolServer::new(plugin_handshake(&limits))
+        .with_tool(Arc::new(ErrorModeTool))
+        .with_limits(limits.clone())
+        .with_deadlines(deadlines.clone());
+    let server_task = tokio::spawn(async move { server.serve(plugin_r, plugin_w, epoch).await });
+
+    let proxy = Arc::new(InMemoryHostCapProxy::new("workspace-root", 1));
+    let client = RpcToolClient::connect(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        proxy,
+        limits,
+        deadlines,
+    )
+    .await
+    .expect("connect");
+
+    // 3a. Direct `SdkError::Cancelled` returned by plugin tool preserves `SdkError::Cancelled`.
+    let err_cancel = client
+        .invoke_tool(ToolInvocation {
+            logical_call_id: LogicalCallId::new(1),
+            tool_id: "error_mode_tool".into(),
+            arguments_json: serde_json::json!({ "mode": "cancelled" }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: Vec::new(),
+        })
+        .await
+        .expect_err("must return Cancelled error");
+    match err_cancel {
+        SdkError::Cancelled(msg) => {
+            assert!(
+                msg.contains("cooperative tool abort"),
+                "unexpected message: {msg}"
+            );
+        }
+        other => panic!("expected SdkError::Cancelled across RPC, got {other:?}"),
+    }
+
+    // 3b. Direct `SdkError::TimedOut` returned by plugin tool preserves `SdkError::TimedOut`.
+    let err_timeout = client
+        .invoke_tool(ToolInvocation {
+            logical_call_id: LogicalCallId::new(2),
+            tool_id: "error_mode_tool".into(),
+            arguments_json: serde_json::json!({ "mode": "timed_out" }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: Vec::new(),
+        })
+        .await
+        .expect_err("must return TimedOut error");
+    match err_timeout {
+        SdkError::TimedOut(msg) => {
+            assert!(
+                msg.contains("wasm wall-clock limit"),
+                "unexpected message: {msg}"
+            );
+        }
+        other => panic!("expected SdkError::TimedOut across RPC, got {other:?}"),
+    }
+
+    // 3c. Host-initiated mid-flight cancel terminates stream with `SdkError::Cancelled`.
+    let mut stream = client
+        .invoke_tool_streaming(ToolInvocation {
+            logical_call_id: LogicalCallId::new(3),
+            tool_id: "error_mode_tool".into(),
+            arguments_json: serde_json::json!({ "mode": "wait_cancel" }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: Vec::new(),
+        })
+        .await
+        .expect("start streaming");
+    match stream.next_event().await {
+        Some(ToolStreamEvent::Progress { .. }) => {}
+        other => panic!("expected progress before cancel, got {other:?}"),
+    }
+    let cancel_outcome = stream
+        .cancel("stop now")
+        .await
+        .expect("cancel must succeed");
+    assert!(matches!(
+        cancel_outcome,
+        oms_wire::CancelOutcome::Acknowledged { .. }
+    ));
+    let terminal_err = stream
+        .wait_output()
+        .await
+        .expect_err("cancelled invocation must terminate with SdkError::Cancelled");
+    assert!(
+        matches!(terminal_err, SdkError::Cancelled(_)),
+        "expected SdkError::Cancelled after host cancel, got {terminal_err:?}"
+    );
+
+    client.shutdown();
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn test_9d_m21_concurrent_cancel_handles_all_receive_actual_cancel_ack() {
+    // Part A: Multiple concurrent callers on cloned `InvocationCancelHandle`s MUST NOT
+    // overwrite each other's oneshot or spuriously return `StreamAlreadyTerminated`;
+    // only ONE `Cancel` frame is sent, and EVERY waiter receives the real `CancelAck`!
+    {
+        let limits = WireLimits::default();
+        let deadlines = WireDeadlines {
+            cancel_deadline: Duration::from_secs(2),
+            ..WireDeadlines::default()
+        };
+        let epoch = ConnectionEpoch::new(904);
+
+        let (host_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+
+        let (release_ack_tx, release_ack_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_fault_tx, release_fault_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer_limits = limits.clone();
+        let peer_task = tokio::spawn(async move {
+            let _ = perform_raw_peer_handshake(
+                &mut peer_r,
+                &mut peer_w,
+                epoch.as_u64(),
+                &peer_limits,
+            )
+            .await;
+
+            // Read Open
+            let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Read first Cancel
+            let (cancel_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cancel_env.request_id, open_env.request_id);
+            assert!(matches!(cancel_env.body, Some(Body::Cancel(_))));
+
+            // Wait until all concurrent callers are registered, also verifying NO duplicate
+            // Cancel frame arrives while they wait.
+            let _ = release_ack_rx.await;
+            let dup = tokio::time::timeout(
+                Duration::from_millis(60),
+                read_frame(&mut peer_r, peer_limits.max_frame_bytes),
+            )
+            .await;
+            assert!(
+                dup.is_err(),
+                "cloned cancel handles MUST NOT emit duplicate Cancel frames, saw {dup:?}"
+            );
+
+            // Emit single CancelAck with authoritative PreDispatchRejected proof.
+            let ack = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: open_env.request_id,
+                parent_request_id: 0,
+                stream_id: open_env.request_id,
+                sequence: 0,
+                body: Some(Body::CancelAck(proto::CancelAck {
+                    non_execution_proof: WireNonExecutionProof::PreDispatchRejected as i32,
+                    detail: "stopped prior to dispatch".into(),
+                })),
+            };
+            write_frame(&mut peer_w, &ack, peer_limits.max_frame_bytes)
+                .await
+                .unwrap();
+
+            // Wait for test to verify late idempotent `cancel()` while stream is still open,
+            // then emit stream-scoped Cancelled Fault.
+            let _ = release_fault_rx.await;
+            let dup_after_ack = tokio::time::timeout(
+                Duration::from_millis(40),
+                read_frame(&mut peer_r, peer_limits.max_frame_bytes),
+            )
+            .await;
+            assert!(
+                dup_after_ack.is_err(),
+                "post-ack idempotent cancel MUST NOT emit another Cancel frame"
+            );
+
+            let fault = Envelope {
+                connection_epoch: epoch.as_u64(),
+                request_id: open_env.request_id,
+                parent_request_id: 0,
+                stream_id: open_env.request_id,
+                sequence: 0,
+                body: Some(Body::Fault(proto::Fault {
+                    code: WireFaultCode::Cancelled as i32,
+                    message: "cancelled cleanly".into(),
+                    fatal: false,
+                })),
+            };
+            write_frame(&mut peer_w, &fault, peer_limits.max_frame_bytes)
+                .await
+                .unwrap();
+            (peer_r, peer_w)
+        });
+
+        let endpoint = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines,
+        )
+        .await
+        .expect("host connect");
+
+        let handle = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .expect("open invocation");
+
+        let c1 = handle.cancel_handle();
+        let c2 = c1.clone();
+        let c3 = c1.clone();
+        let c4 = c1.clone();
+
+        let t1 = tokio::spawn(async move { c1.cancel("caller-1").await });
+        let t2 = tokio::spawn(async move { c2.cancel("caller-2").await });
+        let t3 = tokio::spawn(async move { c3.cancel("caller-3").await });
+
+        // Give all 3 tasks time to enter `cancel()` concurrently before peer emits CancelAck!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = release_ack_tx.send(());
+
+        let (r1, r2, r3) = tokio::time::timeout(Duration::from_secs(2), async {
+            (t1.await.unwrap(), t2.await.unwrap(), t3.await.unwrap())
+        })
+        .await
+        .expect("all 3 concurrent cancel waiters must resolve promptly");
+
+        let expected = oms_wire::CancelOutcome::Acknowledged {
+            non_execution_proof: WireNonExecutionProof::PreDispatchRejected,
+            detail: "stopped prior to dispatch".into(),
+        };
+        assert_eq!(r1.expect("caller 1 ok"), expected);
+        assert_eq!(r2.expect("caller 2 ok"), expected);
+        assert_eq!(r3.expect("caller 3 ok"), expected);
+
+        // Even a 4th caller arriving AFTER CancelAck but BEFORE terminal Fault observes
+        // the cached Acknowledged outcome immediately without blocking or re-sending Cancel.
+        let r4 = tokio::time::timeout(Duration::from_millis(100), c4.cancel("caller-4"))
+            .await
+            .expect("late idempotent cancel must resolve immediately")
+            .expect("caller 4 ok");
+        assert_eq!(r4, expected);
+
+        let _ = release_fault_tx.send(());
+        let term = handle.wait_finish().await.expect_err("stream ends with Cancelled fault");
+        assert!(matches!(
+            term,
+            WireError::RemoteFault {
+                code: WireFaultCode::Cancelled,
+                ..
+            }
+        ));
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer_task)
+            .await
+            .expect("peer task ok")
+            .expect("peer join ok");
+        endpoint.shutdown();
+    }
+
+    // Part B: Two concurrent cancel waiters when peer completely ignores Cancel BOTH receive
+    // `Err(WireError::CancelDeadlineExceeded)` rather than one getting `StreamAlreadyTerminated`!
+    {
+        let limits = WireLimits::default();
+        let deadlines = WireDeadlines {
+            cancel_deadline: Duration::from_millis(120),
+            invocation_deadline: Duration::from_secs(5),
+            ..WireDeadlines::default()
+        };
+        let epoch = ConnectionEpoch::new(905);
+
+        let (host_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_stream);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer_stream);
+
+        let peer_limits = limits.clone();
+        let peer_task = tokio::spawn(async move {
+            let _ = perform_raw_peer_handshake(
+                &mut peer_r,
+                &mut peer_w,
+                epoch.as_u64(),
+                &peer_limits,
+            )
+            .await;
+            // Read Open & Cancel, then deliberately ignore Cancel!
+            let _ = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;
+            let _ = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            (peer_r, peer_w)
+        });
+
+        let endpoint = RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            deadlines,
+        )
+        .await
+        .expect("host connect");
+
+        let handle = endpoint
+            .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .expect("open invocation");
+        let c1 = handle.cancel_handle();
+        let c2 = c1.clone();
+
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(c1.cancel("w1"), c2.cancel("w2"))
+        })
+        .await
+        .expect("both cancel waiters must terminate by cancel_deadline");
+
+        assert!(
+            matches!(r1, Err(WireError::CancelDeadlineExceeded { .. })),
+            "waiter 1 expected CancelDeadlineExceeded, got {r1:?}"
+        );
+        assert!(
+            matches!(r2, Err(WireError::CancelDeadlineExceeded { .. })),
+            "waiter 2 expected CancelDeadlineExceeded, got {r2:?}"
+        );
+
+        let _ = peer_task.await;
     }
 }

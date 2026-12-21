@@ -280,7 +280,7 @@ async fn handle_inbound_invocation(
             WireNonExecutionProof::PreDispatchRejected,
             "cancelled prior to tool dispatch",
         );
-        let _ = inv.fail(WireFaultCode::InternalError, "cancelled prior to dispatch");
+        let _ = inv.fail(WireFaultCode::Cancelled, "cancelled prior to dispatch");
         return;
     }
 
@@ -369,7 +369,7 @@ async fn handle_inbound_invocation(
                         WireNonExecutionProof::None,
                         "cancelled mid-execution; non-execution not proven",
                     );
-                    let _ = inv.fail(WireFaultCode::InternalError, "invocation cancelled by host");
+                    let _ = inv.fail(WireFaultCode::Cancelled, "invocation cancelled by host");
                 }
             }
         }

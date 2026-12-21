@@ -73,38 +73,68 @@ pub struct HostFsListResponse {
 // Tool Execution Context Helpers (Cooperative Cancel + Flow-Controlled Progress)
 // ============================================================================
 
+#[derive(Debug, Clone)]
+enum CancelSignalInner {
+    Never,
+    Watch(watch::Receiver<bool>),
+}
+
 /// Cooperative cancellation signal passed to [`Tool::execute`].
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CancelSignal {
-    rx: watch::Receiver<bool>,
+    inner: CancelSignalInner,
 }
 
 impl CancelSignal {
     /// Create a `(sender, signal)` pair for in-process or RPC tool execution.
     pub fn channel() -> (watch::Sender<bool>, Self) {
         let (tx, rx) = watch::channel(false);
-        (tx, Self { rx })
+        (
+            tx,
+            Self {
+                inner: CancelSignalInner::Watch(rx),
+            },
+        )
     }
 
-    /// Create a signal that is never cancelled (convenience for tests).
+    /// Create a signal that is never cancelled (convenience for tests and non-cancellable paths).
     pub fn never() -> Self {
-        let (_tx, rx) = watch::channel(false);
-        Self { rx }
+        Self {
+            inner: CancelSignalInner::Never,
+        }
     }
 
     /// Returns `true` if cancellation has been triggered.
     pub fn is_cancelled(&self) -> bool {
-        *self.rx.borrow()
+        match &self.inner {
+            CancelSignalInner::Never => false,
+            CancelSignalInner::Watch(rx) => *rx.borrow(),
+        }
     }
 
     /// Wait asynchronously until cancellation is triggered.
+    ///
+    /// Resolves only once cancellation has actually been signalled (`is_cancelled() == true`).
+    /// For [`CancelSignal::never`] — or if a [`CancelSignal::channel`] sender is dropped
+    /// without ever transitioning the flag to `true` — this future remains pending forever.
     pub async fn cancelled(&mut self) {
-        if *self.rx.borrow() {
-            return;
-        }
-        while self.rx.changed().await.is_ok() {
-            if *self.rx.borrow() {
-                return;
+        match &mut self.inner {
+            CancelSignalInner::Never => std::future::pending::<()>().await,
+            CancelSignalInner::Watch(rx) => {
+                if *rx.borrow() {
+                    return;
+                }
+                while rx.changed().await.is_ok() {
+                    if *rx.borrow() {
+                        return;
+                    }
+                }
+                // Re-check final value in case sender set `true` and dropped immediately;
+                // if still `false`, remain pending rather than spuriously cancelling.
+                if *rx.borrow() {
+                    return;
+                }
+                std::future::pending::<()>().await
             }
         }
     }

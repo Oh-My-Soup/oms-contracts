@@ -74,6 +74,13 @@ pub enum EngineEvent {
         turn_id: TurnId,
         delta: String,
     },
+    /// Canonical streaming reasoning/thinking delta bound to the coordinator's active turn (`M7`).
+    AssistantReasoningDelta {
+        session_id: SessionId,
+        run_id: RunId,
+        turn_id: TurnId,
+        delta: String,
+    },
     ToolCallStatus {
         session_id: SessionId,
         turn_id: TurnId,
@@ -92,6 +99,14 @@ pub enum EngineEvent {
         run_id: RunId,
         turn_id: TurnId,
         finish_reason: ProviderFinishReason,
+    },
+    /// Explicit terminal turn-failure event clearing active-turn UI state (`H7`).
+    TurnFailed {
+        session_id: SessionId,
+        run_id: RunId,
+        turn_id: TurnId,
+        code: String,
+        message: String,
     },
     HostUiRequested(HostUiRequest),
     Warning {
