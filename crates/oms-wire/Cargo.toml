@@ -1,6 +1,6 @@
 [package]
 name = "oms-wire"
-description = "Length-prefixed Protobuf RPC wire protocol, fail-closed enum validation, and deadlock-free multiplexed RpcEndpoint for OMS v2 (RFC-0001)"
+description = "Protobuf wire protocol between OMS and tool processes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "oms-conformance"
-description = "Contract, Protobuf wire protocol, flow-control, callback, and R17 stalled-peer conformance test suite for OMS v2 (RFC-0001)"
+description = "Conformance tests for the OMS contracts, wire protocol and SDK"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

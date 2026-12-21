@@ -1,6 +1,6 @@
 [package]
 name = "oms-wit"
-description = "WebAssembly Component Model (WIT) interface definitions for OMS v2 ConfinedComponent plugins (RFC-0001 §4.1, §4.3)"
+description = "WebAssembly component interface for OMS tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "oms-sdk"
-description = "Async Rust slot traits, HostCapProxy, and ready-to-use RpcToolServer/RpcToolClient for OMS v2 (RFC-0001)"
+description = "Traits and RPC adapters for writing OMS modules"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

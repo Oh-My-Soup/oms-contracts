@@ -1,6 +1,6 @@
 [package]
 name = "oms-contracts"
-description = "Pure semantic domain contracts, version constants, manifests, and security DTOs for OMS v2 (RFC-0001)"
+description = "Shared data types and module manifest for OMS"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
