@@ -5,13 +5,18 @@ use crate::authority::CapabilitySpec;
 /// Handle of the whole file system, for a call that no sandbox limits.
 pub const HOST_FILESYSTEM_HANDLE: &str = "host-filesystem";
 
+/// Deepest nesting of `Delegate` that a notice follows. No JSON decoder of OMS accepts more.
+const MAX_DELEGATE_DEPTH: usize = 64;
+
 /// Name what `capabilities` allow beyond the workspace, or `None` if they stay in it.
+///
+/// Capabilities that are nested too deeply to check count as the widest authority.
 ///
 /// An approval prompt shows this where it cannot scroll away or be cut, because the capabilities
 /// themselves are too long for that.
 pub fn wide_authority_notice(capabilities: &[CapabilitySpec]) -> Option<&'static str> {
     let mut reach = Reach::default();
-    reach.add(capabilities);
+    reach.add(capabilities, MAX_DELEGATE_DEPTH);
     match (
         reach.has_all_files,
         reach.starts_processes,
@@ -34,7 +39,8 @@ struct Reach {
 }
 
 impl Reach {
-    fn add(&mut self, capabilities: &[CapabilitySpec]) {
+    /// Add what `capabilities` allow, with at most `depth_left` more levels of `Delegate`.
+    fn add(&mut self, capabilities: &[CapabilitySpec], depth_left: usize) {
         for capability in capabilities {
             match capability {
                 CapabilitySpec::ProcessSpawn { allow_network, .. } => {
@@ -47,7 +53,16 @@ impl Reach {
                     self.has_all_files |= root_handle.as_str() == HOST_FILESYSTEM_HANDLE;
                 }
                 // What a call may pass on reaches as far as what it uses itself.
-                CapabilitySpec::Delegate { delegatable, .. } => self.add(delegatable),
+                CapabilitySpec::Delegate { delegatable, .. } => match depth_left.checked_sub(1) {
+                    Some(depth_left) => self.add(delegatable, depth_left),
+                    None => {
+                        *self = Self {
+                            has_all_files: true,
+                            starts_processes: true,
+                            has_network: true,
+                        };
+                    }
+                },
                 CapabilitySpec::SecretUse { .. }
                 | CapabilitySpec::SessionRead { .. }
                 | CapabilitySpec::SessionAppend { .. }
@@ -103,5 +118,24 @@ mod tests {
         ] {
             assert_eq!(wide_authority_notice(&capabilities), expected);
         }
+    }
+
+    #[test]
+    fn authority_that_is_nested_too_deeply_counts_as_the_widest() {
+        let nested = |levels: usize| {
+            (0..levels).fold(vec![write_to("workspace-root")], |delegatable, _| {
+                vec![CapabilitySpec::Delegate {
+                    delegatable,
+                    max_depth: 1,
+                }]
+            })
+        };
+        assert_eq!(wide_authority_notice(&nested(MAX_DELEGATE_DEPTH)), None);
+
+        let too_deep = nested(MAX_DELEGATE_DEPTH + 1);
+        assert_eq!(wide_authority_notice(&too_deep), Some("NO SANDBOX"));
+        // Nothing that was decoded gets this far, so the notice is right for all of it.
+        let json = serde_json::to_string(&too_deep).unwrap();
+        assert!(serde_json::from_str::<Vec<CapabilitySpec>>(&json).is_err());
     }
 }
