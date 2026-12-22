@@ -1,6 +1,9 @@
 //! Content-addressed storage of immutable replay payloads (RFC-0001 §4.4 Slot 1, R9).
 
-use std::{collections::BTreeMap, sync::RwLock};
+use std::{
+    collections::BTreeMap,
+    sync::{PoisonError, RwLock, RwLockReadGuard},
+};
 
 use oms_contracts::{BlobRef, ContentDigest, ContractError};
 use thiserror::Error;
@@ -29,7 +32,7 @@ impl InMemoryReplayPayloadStore {
     }
 
     pub fn len(&self) -> usize {
-        self.blobs.read().map_or(0, |blobs| blobs.len())
+        self.read().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -37,24 +40,24 @@ impl InMemoryReplayPayloadStore {
     }
 
     pub fn contains(&self, blob_ref: &BlobRef) -> bool {
-        self.blobs
-            .read()
-            .is_ok_and(|blobs| blobs.contains_key(blob_ref))
+        self.read().contains_key(blob_ref)
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, BTreeMap<BlobRef, Vec<u8>>> {
+        self.blobs.read().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl ReplayPayloadStore for InMemoryReplayPayloadStore {
     fn store_bytes(&self, blob_ref: BlobRef, bytes: Vec<u8>) {
-        if let Ok(mut guard) = self.blobs.write() {
-            guard.insert(blob_ref, bytes);
-        }
+        self.blobs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(blob_ref, bytes);
     }
 
     fn load_bytes(&self, blob_ref: &BlobRef) -> Option<Vec<u8>> {
-        self.blobs
-            .read()
-            .ok()
-            .and_then(|blobs| blobs.get(blob_ref).cloned())
+        self.read().get(blob_ref).cloned()
     }
 }
 
