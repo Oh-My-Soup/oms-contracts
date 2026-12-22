@@ -165,20 +165,11 @@ impl CancelSignal {
         match &mut self.inner {
             CancelSignalInner::Never => std::future::pending::<()>().await,
             CancelSignalInner::Watch(rx) => {
-                if *rx.borrow() {
-                    return;
+                // Also checks the last value of a sender that is gone.
+                let abandoned = rx.wait_for(|cancelled| *cancelled).await.is_err();
+                if abandoned {
+                    std::future::pending::<()>().await;
                 }
-                while rx.changed().await.is_ok() {
-                    if *rx.borrow() {
-                        return;
-                    }
-                }
-                // Re-check final value in case sender set `true` and dropped immediately;
-                // if still `false`, remain pending rather than spuriously cancelling.
-                if *rx.borrow() {
-                    return;
-                }
-                std::future::pending::<()>().await;
             }
         }
     }

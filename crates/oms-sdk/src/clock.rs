@@ -48,19 +48,10 @@ impl FixedClock {
 
     /// Move the clock forward. It stops at `u64::MAX` and never wraps.
     pub fn advance_ms(&self, delta_ms: u64) {
-        let mut current = self.now_ms.load(Ordering::Acquire);
-        loop {
-            let next = current.saturating_add(delta_ms);
-            match self.now_ms.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(observed) => current = observed,
-            }
-        }
+        self.now_ms
+            .update(Ordering::AcqRel, Ordering::Acquire, |now_ms| {
+                now_ms.saturating_add(delta_ms)
+            });
     }
 }
 

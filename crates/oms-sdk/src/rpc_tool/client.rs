@@ -1,9 +1,6 @@
 //! Host side: calls the tools of a plugin over RPC.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 use oms_contracts::{
     ConnectionEpoch, ContractSlot, LogicalCallId, ToolDescriptor, ToolInvocation, ToolOutput,
@@ -17,7 +14,9 @@ use oms_wire::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::host_calls::{ActiveInvocationAuth, ActiveInvocationGuard, dispatch_host_call};
+use super::host_calls::{
+    ActiveInvocationAuth, ActiveInvocationGuard, ActiveInvocations, dispatch_host_call,
+};
 use crate::{error::SdkError, traits::HostCapProxy};
 
 /// Streaming event produced by [`ToolInvocationStream::next_event`].
@@ -118,7 +117,7 @@ impl ToolInvocationStream {
 /// [`HostCapProxy`].
 pub struct RpcToolClient {
     endpoint: Arc<RpcEndpoint>,
-    active_invocations: Arc<Mutex<HashMap<u64, ActiveInvocationAuth>>>,
+    active_invocations: ActiveInvocations,
     callback_dispatcher: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -161,19 +160,17 @@ impl RpcToolClient {
             ))));
         }
 
-        let active_invocations: Arc<Mutex<HashMap<u64, ActiveInvocationAuth>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
+        let active_invocations = ActiveInvocations::default();
         let callback_dispatcher = endpoint.take_incoming_callbacks().map(|mut rx| {
-            let active_ref = Arc::clone(&active_invocations);
+            let active_invocations = active_invocations.clone();
             tokio::spawn(async move {
                 while let Some(cb) = rx.recv().await {
-                    let proxy = Arc::clone(&host_caps);
-                    let active_for_cb = Arc::clone(&active_ref);
                     // Spawn each HostCall concurrently so callbacks never block one another or the demux!
-                    tokio::spawn(async move {
-                        dispatch_host_call(cb, proxy, active_for_cb).await;
-                    });
+                    tokio::spawn(dispatch_host_call(
+                        cb,
+                        Arc::clone(&host_caps),
+                        active_invocations.clone(),
+                    ));
                 }
             })
         });
@@ -311,17 +308,14 @@ impl RpcToolClient {
         // Hold `active_invocations` across `open_invocation` (synchronous O(1), no `.await`)
         // so an immediate plugin `HostCall` can never race ahead of host authorization setup.
         let handle = {
-            let mut active = self
-                .active_invocations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut active = self.active_invocations.lock();
             let handle = self.endpoint.open_invocation(open)?;
             active.insert(handle.request_id(), auth);
             handle
         };
 
         let auth_guard = ActiveInvocationGuard {
-            active_invocations: Arc::clone(&self.active_invocations),
+            active_invocations: self.active_invocations.clone(),
             request_id: handle.request_id(),
         };
         Ok(ToolInvocationStream { handle, auth_guard })
@@ -329,21 +323,14 @@ impl RpcToolClient {
 
     /// Cleanly shut down the RPC client connection.
     pub fn shutdown(&self) {
-        self.active_invocations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.active_invocations.lock().clear();
         self.endpoint.shutdown();
     }
 }
 
 impl Drop for RpcToolClient {
     fn drop(&mut self) {
-        self.active_invocations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.endpoint.shutdown();
+        self.shutdown();
         if let Some(handle) = self.callback_dispatcher.take() {
             handle.abort();
         }

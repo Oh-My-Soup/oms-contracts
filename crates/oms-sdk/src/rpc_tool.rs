@@ -13,12 +13,31 @@ use oms_contracts::{
     ContractSlot, RPC_PROTOCOL_MIN_WIRE_VERSION, RPC_PROTOCOL_VERSION, RPC_PROTOCOL_WIRE_VERSION,
     TrustClass,
 };
-use oms_wire::{WireLimits, proto::HandshakeInfo, trust_class_to_wire};
+use oms_wire::{
+    WireLimits,
+    proto::{HandshakeInfo, WireFaultCode},
+    trust_class_to_wire,
+};
 
 pub use self::{
     client::{RpcToolClient, ToolInvocationStream, ToolStreamEvent},
     server::RpcToolServer,
 };
+
+/// Why a call fails, as the other side gets to know it.
+struct CallFault {
+    code: WireFaultCode,
+    message: String,
+}
+
+impl CallFault {
+    fn new(code: WireFaultCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
 
 /// Construct a validated [`HandshakeInfo`] populated from module metadata and [`WireLimits`].
 pub fn default_handshake_info(
