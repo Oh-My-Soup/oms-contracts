@@ -997,6 +997,9 @@ impl Drop for InvocationHandle {
 /// Supports flow-controlled streaming progress (`send_data`), cooperative cancellation
 /// (`cancelled` / `send_cancel_ack`), mid-invocation host callbacks (`host_call`), and
 /// ordered single-terminal completion (`finish` / `fail`).
+///
+/// Dropping it without `finish` or `fail`, for example because the handler panicked, ends
+/// the stream with a non-fatal `InternalError` `Fault`.
 pub struct InboundInvocation {
     inner: Arc<EndpointInner>,
     request_id: u64,
@@ -1195,6 +1198,43 @@ impl InboundInvocation {
             })),
         };
         self.inner.enqueue_control_nonblocking(env)
+    }
+}
+
+impl Drop for InboundInvocation {
+    fn drop(&mut self) {
+        // `finish`, `fail` and teardown all remove the stream, so a stream that is still here
+        // is open and has had no terminal frame.
+        let removed = self
+            .inner
+            .lock_state()
+            .inbound_streams
+            .remove(&self.request_id);
+        let Some(stream) = removed else {
+            return;
+        };
+        // Helper tasks that still hold a context handle must not wait for window credit on a
+        // stream that is gone: their write deadline would tear down the whole connection.
+        stream.cancel_notify.notify_waiters();
+
+        let env = Envelope {
+            connection_epoch: self.inner.connection_epoch.as_u64(),
+            request_id: self.request_id,
+            parent_request_id: 0,
+            stream_id: self.request_id,
+            sequence: stream.next_send_seq,
+            body: Some(Body::Fault(proto::Fault {
+                code: WireFaultCode::InternalError as i32,
+                message: "the call handler stopped before it sent a result; it may have panicked"
+                    .into(),
+                fatal: false,
+            })),
+        };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a failed enqueue means the endpoint is closed or was just torn down, which ends the stream too"
+        )]
+        let _ = self.inner.enqueue_control_nonblocking(env);
     }
 }
 
@@ -1818,14 +1858,18 @@ fn dispatch_frame(
             };
 
             // Nonblocking dispatch — NEVER await!
-            if let Ok(()) = incoming_inv_tx.try_send(inv) {
-                true
-            } else {
-                inner.fault_and_teardown(
-                    request_id,
-                    &WireError::Overload("incoming invocation queue full or closed".into()),
-                );
-                false
+            match incoming_inv_tx.try_send(inv) {
+                Ok(()) => true,
+                Err(rejected) => {
+                    inner.fault_and_teardown(
+                        request_id,
+                        &WireError::Overload("incoming invocation queue full or closed".into()),
+                    );
+                    // Dropped only after teardown removed the stream, so that the drop does not
+                    // send a second terminal frame for it.
+                    drop(rejected);
+                    false
+                }
             }
         }
 

@@ -4153,3 +4153,254 @@ async fn test_9d_m21_concurrent_cancel_handles_all_receive_actual_cancel_ack() {
         let _ = peer_task.await;
     }
 }
+
+// ============================================================================
+// TEST 10: A Panicked or Dropped Handler Ends Its Stream Exactly Once
+// ============================================================================
+
+/// Counts the entries of the `items` argument, and panics when it is missing.
+struct CountItemsTool;
+
+#[async_trait]
+impl Tool for CountItemsTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: "count_items".into(),
+            description: "Counts items and panics without them".into(),
+            input_schema_json: serde_json::json!({"type": "object"}),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: Vec::new(),
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        _ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let items = invocation.arguments_json["items"]
+            .as_array()
+            .expect("deliberate test panic: `items` is missing");
+        Ok(ToolOutput::text(format!("{} items", items.len())))
+    }
+}
+
+#[tokio::test]
+async fn test_10a_panicking_tool_faults_its_call_and_keeps_the_connection() {
+    let limits = WireLimits::default();
+    // The default invocation deadline is 60 seconds, far above the 1 second allowed below.
+    let deadlines = WireDeadlines::default();
+    let epoch = ConnectionEpoch::new(1001);
+
+    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+
+    let server = RpcToolServer::new(plugin_handshake(&limits))
+        .with_tool(Arc::new(CountItemsTool))
+        .with_tool(Arc::new(ErrorModeTool))
+        .with_limits(limits.clone())
+        .with_deadlines(deadlines.clone());
+    let server_task = tokio::spawn(async move { server.serve(plugin_r, plugin_w, epoch).await });
+
+    let client = RpcToolClient::connect(
+        host_r,
+        host_w,
+        epoch,
+        host_handshake(&limits),
+        Arc::new(InMemoryHostCapProxy::new("workspace-root", 1)),
+        limits,
+        deadlines,
+    )
+    .await
+    .expect("connect");
+
+    let make_inv = |id: u64, tool_id: &str, arguments_json: serde_json::Value| ToolInvocation {
+        logical_call_id: LogicalCallId::new(id),
+        tool_id: tool_id.into(),
+        arguments_json,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    };
+
+    // Another call is in progress while the tool panics.
+    let mut sibling = client
+        .invoke_tool_streaming(make_inv(
+            1,
+            "error_mode_tool",
+            serde_json::json!({ "mode": "wait_cancel" }),
+        ))
+        .await
+        .expect("open sibling");
+    match sibling.next_event().await {
+        Some(ToolStreamEvent::Progress { .. }) => {}
+        other => panic!("expected progress from the sibling, got {other:?}"),
+    }
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.invoke_tool(make_inv(2, "count_items", serde_json::json!({}))),
+    )
+    .await
+    .expect("a panicking tool must not leave the host waiting")
+    .expect_err("a panicking tool must fail its call");
+    assert!(
+        matches!(
+            err,
+            SdkError::Wire(WireError::RemoteFault {
+                code: WireFaultCode::InternalError,
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert!(!client.endpoint().is_closed());
+
+    let output = client
+        .invoke_tool(make_inv(
+            3,
+            "count_items",
+            serde_json::json!({ "items": [1, 2] }),
+        ))
+        .await
+        .expect("the same connection still serves calls");
+    assert_eq!(
+        output.content_blocks,
+        vec![ContentBlock::Text {
+            text: "2 items".into()
+        }]
+    );
+
+    sibling.cancel("done").await.expect("cancel sibling");
+    let sibling_err = sibling
+        .wait_output()
+        .await
+        .expect_err("the sibling ends because it was cancelled");
+    assert!(
+        matches!(sibling_err, SdkError::Cancelled(_)),
+        "{sibling_err:?}"
+    );
+
+    client.shutdown();
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn test_10b_inbound_invocation_sends_exactly_one_terminal_frame() {
+    let limits = WireLimits::default();
+    let epoch = ConnectionEpoch::new(1002);
+
+    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+    let (host, plugin) = tokio::join!(
+        RpcEndpoint::connect_host(
+            host_r,
+            host_w,
+            epoch,
+            host_handshake(&limits),
+            limits.clone(),
+            WireDeadlines::default(),
+        ),
+        RpcEndpoint::accept_plugin(
+            plugin_r,
+            plugin_w,
+            epoch,
+            plugin_handshake(&limits),
+            limits.clone(),
+            WireDeadlines::default(),
+        ),
+    );
+    let host = host.expect("host connect");
+    let plugin = plugin.expect("plugin accept");
+    let mut inv_rx = plugin.take_incoming_invocations().unwrap();
+    let open_call = || {
+        host.open_invocation(open_tool_list(limits.initial_stream_window_bytes))
+            .expect("open invocation")
+    };
+
+    // The host closes the connection when a stream gets a second terminal frame. Frames keep
+    // their order, so each case below would fail if an earlier one had sent an extra frame.
+
+    // `fail`
+    let call = open_call();
+    let inv = inv_rx.recv().await.expect("Open for fail");
+    inv.fail(WireFaultCode::NotFound, "no such tool")
+        .expect("send fault");
+    assert!(matches!(
+        call.wait_finish().await,
+        Err(WireError::RemoteFault {
+            code: WireFaultCode::NotFound,
+            ..
+        })
+    ));
+
+    // `finish`
+    let call = open_call();
+    let inv = inv_rx.recv().await.expect("Open for finish");
+    let finish = proto::Finish {
+        payload: Some(finish::Payload::RawPayload(b"done".to_vec())),
+    };
+    inv.finish(finish.clone()).await.expect("send finish");
+    assert_eq!(call.wait_finish().await, Ok(finish));
+
+    // Cancelled by the host, then dropped without an answer.
+    let call = open_call();
+    let inv = inv_rx.recv().await.expect("Open for cancel");
+    let (outcome, ()) = tokio::join!(call.cancel("stop"), async move {
+        inv.cancelled().await;
+        drop(inv);
+    });
+    assert_eq!(
+        outcome,
+        Ok(oms_wire::CancelOutcome::StreamAlreadyTerminated)
+    );
+    assert!(matches!(
+        call.wait_finish().await,
+        Err(WireError::RemoteFault {
+            code: WireFaultCode::InternalError,
+            ..
+        })
+    ));
+
+    // Dropped after progress, on a thread that has no async runtime.
+    let call = open_call();
+    let inv = inv_rx.recv().await.expect("Open for drop");
+    inv.send_data(proto::Data {
+        payload: Some(data::Payload::Chunk(vec![1; 16])),
+    })
+    .await
+    .expect("send progress");
+    std::thread::spawn(move || drop(inv))
+        .join()
+        .expect("dropping outside a runtime must not panic");
+    let result = tokio::time::timeout(Duration::from_secs(1), call.wait_finish())
+        .await
+        .expect("a dropped invocation must not leave the host waiting");
+    assert!(matches!(
+        result,
+        Err(WireError::RemoteFault {
+            code: WireFaultCode::InternalError,
+            ..
+        })
+    ));
+    assert!(!host.is_closed(), "{:?}", host.close_reason());
+    assert!(!plugin.is_closed(), "{:?}", plugin.close_reason());
+
+    // Dropped after a normal shutdown: the close reason stays as it was.
+    let _call = open_call();
+    let inv = inv_rx.recv().await.expect("Open before shutdown");
+    plugin.shutdown();
+    let reason = plugin.close_reason();
+    drop(inv);
+    assert_eq!(plugin.close_reason(), reason);
+    host.shutdown();
+}

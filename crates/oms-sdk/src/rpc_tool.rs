@@ -186,6 +186,8 @@ impl ProgressSink for RpcProgressSink {
 /// Tools executed by `RpcToolServer` automatically receive a [`HostCapProxy`] that
 /// transparently issues mid-invocation `HostCall` callbacks (`fs_read` / `fs_list`)
 /// over the same duplex connection with zero deadlock.
+///
+/// A tool that panics fails its own call with `InternalError`. Other calls are not affected.
 pub struct RpcToolServer {
     handshake_info: HandshakeInfo,
     tools: HashMap<String, Arc<dyn Tool>>,
@@ -272,7 +274,7 @@ impl RpcToolServer {
         for task in active_tasks {
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "the connection is closed, so a panicked handler has no invocation left to report to"
+                reason = "a panicked handler already answered its call, because dropping the invocation sends a fault"
             )]
             let _ = task.await;
         }
