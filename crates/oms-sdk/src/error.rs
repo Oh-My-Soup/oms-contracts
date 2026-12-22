@@ -39,10 +39,15 @@ pub enum SdkError {
     #[error("wire error: {0}")]
     Wire(#[from] WireError),
 
-    /// The connection to the module was torn down after the call was sent, so the outcome of the
-    /// call is unknown: it may have taken effect.
-    #[error("connection to the module was lost during the call, its outcome is unknown: {0}")]
+    /// The connection to the module or server was torn down after the call was sent, so the
+    /// outcome of the call is unknown: it may have taken effect.
+    #[error("connection was lost during the call, its outcome is unknown: {0}")]
     ConnectionLost(WireError),
+
+    /// A memory backend refused an exchange, because the user deleted the memory of its scope after
+    /// the exchange was made. It must not be offered again.
+    #[error("memory was deleted: {0}")]
+    MemoryDeleted(String),
 
     /// Domain contract validation error.
     #[error("contract error: {0}")]
@@ -54,10 +59,17 @@ pub enum SdkError {
 }
 
 impl SdkError {
+    /// [`Self::ConnectionLost`] for a transport that has no wire endpoint, such as HTTP.
+    pub fn connection_lost(reason: impl Into<String>) -> Self {
+        Self::ConnectionLost(WireError::ConnectionClosed(reason.into()))
+    }
+
     /// Map an [`SdkError`] into a wire [`WireFaultCode`] for `HostReply` or stream `Fault`.
     pub fn to_wire_fault_code(&self) -> WireFaultCode {
         match self {
-            Self::CapabilityDenied(_) | Self::StaleEpoch(_) => WireFaultCode::CapabilityDenied,
+            Self::CapabilityDenied(_) | Self::StaleEpoch(_) | Self::MemoryDeleted(_) => {
+                WireFaultCode::CapabilityDenied
+            }
             Self::NotFound(_) => WireFaultCode::NotFound,
             Self::InvalidArgument(_) | Self::Contract(_) => WireFaultCode::InvalidArgument,
             Self::Cancelled(_) => WireFaultCode::Cancelled,

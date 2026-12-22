@@ -381,6 +381,11 @@ impl fmt::Display for ContentDigest {
 /// - Current-directory segments (`.`)
 /// - Empty path segments (`a//b` or trailing `/`)
 /// - Windows drive prefixes (`C:...`)
+/// - On Windows: segments with `:`, which names a data stream of a file (`a.txt:b`), and segments
+///   that end in a dot or a space, which Windows drops
+///
+/// Two paths that differ in case are different values, also where they lead to the same file. A
+/// grant for `src` therefore does not cover `SRC`.
 ///
 /// An empty path `""` is represented by `RelativeResourcePath::root()` and refers
 /// to the root of the bound [`ResourceHandleId`].
@@ -439,6 +444,11 @@ impl RelativeResourcePath {
             if segment == "." || segment == ".." {
                 return Err(ContractError::InvalidRelativePath(format!(
                     "traversal or dot segment `{segment}` is forbidden"
+                )));
+            }
+            if cfg!(windows) && (segment.contains(':') || segment.ends_with(['.', ' '])) {
+                return Err(ContractError::InvalidRelativePath(format!(
+                    "segment `{segment}` is another name of a file on Windows"
                 )));
             }
         }
@@ -507,4 +517,27 @@ pub enum EffectLifecycleState {
     OutcomeUnknown,
     /// Atomically adopted into the Canonical Transcript (at-most-once terminal adoption).
     Recorded,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_name_of_a_file_is_refused_on_windows() {
+        for path in [
+            "a.txt:hidden",
+            "a.txt::$DATA",
+            "dir::$INDEX_ALLOCATION/a.txt",
+            "dir./a.txt",
+            "a.txt ",
+        ] {
+            assert_eq!(
+                RelativeResourcePath::parse(path).is_err(),
+                cfg!(windows),
+                "{path}"
+            );
+        }
+        assert!(RelativeResourcePath::parse(".hidden/a.b.txt").is_ok());
+    }
 }

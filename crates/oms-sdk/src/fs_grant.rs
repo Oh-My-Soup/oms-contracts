@@ -45,6 +45,9 @@ fn mentions_epoch_fence(message: &str) -> bool {
 }
 
 /// The part of `req_path` below `subpath`, or `None` when it is outside.
+///
+/// Compares the text as it is, on every system. Where the file system ignores case, `SRC/a` is
+/// refused although it is the granted `src/a`. The reverse could grant a file that nobody named.
 fn relative_path_within_prefix<'a>(
     subpath: Option<&RelativeResourcePath>,
     req_path: &'a RelativeResourcePath,
@@ -211,6 +214,7 @@ mod tests {
             ("src/nested/lib.rs", 1),
             ("src2/lib.rs", 1),
             ("lib.rs", 1),
+            ("SRC/lib.rs", 1),
         ] {
             assert!(!may_read(&grants, path, max_bytes), "{path} {max_bytes}");
         }
