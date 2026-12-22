@@ -1,0 +1,133 @@
+//! Content-addressed storage of immutable replay payloads (RFC-0001 §4.4 Slot 1, R9).
+
+use std::{collections::BTreeMap, sync::RwLock};
+
+use oms_contracts::{BlobRef, ContentDigest, ContractError};
+use thiserror::Error;
+
+const SHA256_BLOB_PREFIX: &str = "blob:sha256:";
+
+/// Content-addressed blob store used to persist and resolve immutable
+/// [`oms_contracts::ReplayAttachment`] payloads referenced by [`BlobRef`].
+pub trait ReplayPayloadStore: Send + Sync {
+    /// Persist immutable raw payload bytes under `blob_ref`.
+    fn store_bytes(&self, blob_ref: BlobRef, bytes: Vec<u8>);
+
+    /// Load immutable raw payload bytes for `blob_ref`, if present.
+    fn load_bytes(&self, blob_ref: &BlobRef) -> Option<Vec<u8>>;
+}
+
+/// Thread-safe in-memory [`ReplayPayloadStore`] keyed by content-addressed [`BlobRef`].
+#[derive(Debug, Default)]
+pub struct InMemoryReplayPayloadStore {
+    blobs: RwLock<BTreeMap<BlobRef, Vec<u8>>>,
+}
+
+impl InMemoryReplayPayloadStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.blobs.read().map_or(0, |blobs| blobs.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn contains(&self, blob_ref: &BlobRef) -> bool {
+        self.blobs
+            .read()
+            .is_ok_and(|blobs| blobs.contains_key(blob_ref))
+    }
+}
+
+impl ReplayPayloadStore for InMemoryReplayPayloadStore {
+    fn store_bytes(&self, blob_ref: BlobRef, bytes: Vec<u8>) {
+        if let Ok(mut guard) = self.blobs.write() {
+            guard.insert(blob_ref, bytes);
+        }
+    }
+
+    fn load_bytes(&self, blob_ref: &BlobRef) -> Option<Vec<u8>> {
+        self.blobs
+            .read()
+            .ok()
+            .and_then(|blobs| blobs.get(blob_ref).cloned())
+    }
+}
+
+/// A stored replay payload does not match the digest in its reference.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("digest mismatch for {blob_ref}: expected {expected}, got {actual}")]
+pub struct ReplayDigestMismatch {
+    pub blob_ref: BlobRef,
+    pub expected: String,
+    pub actual: String,
+}
+
+/// Content-address raw payload bytes with SHA-256 (`blob:sha256:<hex>`) and persist them
+/// in `store` (if provided).
+pub fn store_verified_payload(
+    store: Option<&dyn ReplayPayloadStore>,
+    bytes: Vec<u8>,
+) -> Result<BlobRef, ContractError> {
+    let digest = ContentDigest::sha256_of(&bytes);
+    let blob_ref = BlobRef::new(format!("{SHA256_BLOB_PREFIX}{}", digest.as_hex()))?;
+    if let Some(payload_store) = store {
+        payload_store.store_bytes(blob_ref.clone(), bytes);
+    }
+    Ok(blob_ref)
+}
+
+/// Load raw payload bytes from `store` and verify SHA-256 integrity whenever `blob_ref`
+/// carries a `blob:sha256:<hex>` content digest.
+pub fn load_verified_payload(
+    store: &dyn ReplayPayloadStore,
+    blob_ref: &BlobRef,
+) -> Result<Option<Vec<u8>>, ReplayDigestMismatch> {
+    let Some(bytes) = store.load_bytes(blob_ref) else {
+        return Ok(None);
+    };
+    if let Some(expected_hex) = blob_ref.as_str().strip_prefix(SHA256_BLOB_PREFIX) {
+        let actual = ContentDigest::sha256_of(&bytes);
+        if actual.as_hex() != expected_hex {
+            return Err(ReplayDigestMismatch {
+                blob_ref: blob_ref.clone(),
+                expected: expected_hex.to_owned(),
+                actual: actual.as_hex().to_owned(),
+            });
+        }
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_payload_is_rejected() {
+        let store = InMemoryReplayPayloadStore::new();
+        let blob_ref = store_verified_payload(Some(&store), b"signed".to_vec()).unwrap();
+        assert_eq!(
+            load_verified_payload(&store, &blob_ref),
+            Ok(Some(b"signed".to_vec()))
+        );
+
+        store.store_bytes(blob_ref.clone(), b"tampered".to_vec());
+        let error = load_verified_payload(&store, &blob_ref).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "digest mismatch for {blob_ref}: expected {}, got {}",
+                ContentDigest::sha256_of(b"signed").as_hex(),
+                ContentDigest::sha256_of(b"tampered").as_hex()
+            )
+        );
+
+        let missing = store_verified_payload(None, b"other".to_vec()).unwrap();
+        assert_eq!(load_verified_payload(&store, &missing), Ok(None));
+    }
+}

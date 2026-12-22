@@ -7,10 +7,11 @@ Shared types, traits and wire protocol for [OMS](https://github.com/Oh-My-Soup/o
 | Crate | Provides |
 | --- | --- |
 | `oms-contracts` | Plain data types: IDs, messages, tool descriptors, permissions, frontend commands and events, and the `oms-module.toml` parser |
-| `oms-sdk` | The async traits a module implements, plus `RpcToolServer` and `RpcToolClient` for tools that run in their own process |
+| `oms-sdk` | The async traits a module implements, `RpcToolServer` and `RpcToolClient` for tools that run in their own process, and the epoch, clock and prompt contribution sources that a host gives to providers |
+| `oms-provider-support` | Code shared by the model providers: SSE and `<think>` parsing, credential scrubbing, error bodies, replay payloads, tool results and projection constraints |
 | `oms-wire` | The Protobuf protocol between the engine and tool processes, with frame limits, flow control and deadlines |
 | `oms-wit` | The WebAssembly component interface for tools, in `wit/oms.wit` |
-| `oms-conformance` | Tests for the types, protocol and SDK, and for replaying conversations across providers |
+| `oms-conformance` | Tests for the types, protocol and SDK |
 
 ## Writing a module
 
@@ -51,11 +52,13 @@ async fn serve() -> Result<(), SdkError> {
 }
 ```
 
+In `main`, `parse_connection_epoch` reads the `--connection-epoch` argument, and `run_stdio_server` runs the server and returns the exit code of the process.
+
 `Tool::execute` receives a context with a cancel signal, a progress reporter and `host_caps`. Use `host_caps` to read files and list directories through the host. [oms-tool-files](https://github.com/Oh-My-Soup/oms-tool-files) is a small complete example.
 
 ## Development
 
-Requires Rust 1.100.1. Clone `oms-engine`, `oms-platform`, `oms-provider-anthropic`, `oms-provider-google` and `oms-provider-openai` next to this repo. The conformance tests use them.
+Requires Rust 1.100.1. No other repos are needed.
 
 ```bash
 cargo test

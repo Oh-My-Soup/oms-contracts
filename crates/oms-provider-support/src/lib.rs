@@ -1,0 +1,54 @@
+//! Request encoding, response parsing and error handling that several OMS model providers share
+//! (RFC-0001 §4.4 Slot 1).
+//!
+//! Functions return small typed errors or plain data. Each provider maps them to its own error
+//! type and text. Rules that hold for one API only stay in that provider.
+
+#![forbid(unsafe_code)]
+
+pub mod call_correlation;
+pub mod contributions;
+pub mod http_error;
+pub mod instructions;
+pub mod logical_call_ids;
+pub mod projection_constraints;
+pub mod projection_digest;
+pub mod replay_store;
+pub mod scrub;
+pub mod sse;
+pub mod think_tags;
+pub mod token_estimate;
+pub mod token_usage;
+pub mod tool_results;
+
+#[cfg(test)]
+mod test_plan;
+
+pub use call_correlation::{
+    MalformedCorrelationKind, NativeCall, NativeCallIdFault, check_native_call_ids,
+};
+pub use contributions::collect_contributions;
+pub use http_error::{ErrorCodeField, ErrorScrub, JsonErrorFormat, parse_error_json};
+pub use instructions::{join_instructions, plain_text};
+pub use logical_call_ids::{LogicalCallIdAllocator, LogicalCallIdsExhausted};
+pub use projection_constraints::ProjectionOutline;
+pub use projection_digest::compute_projection_digest;
+pub use replay_store::{
+    InMemoryReplayPayloadStore, ReplayDigestMismatch, ReplayPayloadStore, load_verified_payload,
+    store_verified_payload,
+};
+pub use scrub::{
+    REDACTED_CREDENTIAL, scrub_error_label, scrub_error_message, scrub_raw_body_excerpt,
+};
+pub use sse::{
+    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseBodyError, SseDecoder, SseFrame, SseFrames,
+    SseUtf8Error, is_sse_response, read_sse_body,
+};
+pub use think_tags::{
+    ThinkSplitChunk, ThinkTagStreamSplitter, ThinkingCallback, strip_leading_think_tags,
+};
+pub use token_estimate::estimate_plan_tokens;
+pub use token_usage::parse_chat_token_usage;
+pub use tool_results::{
+    MissingNativeCallId, encode_tool_outcome, extract_host_call_order, order_tool_results,
+};

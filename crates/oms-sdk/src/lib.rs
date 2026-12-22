@@ -4,17 +4,29 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clock;
+pub mod contribution_resolver;
 pub mod error;
+pub mod fencing_epochs;
+pub mod fs_grant;
 pub mod rpc_tool;
+pub mod stdio_server;
+pub mod terminal_text;
 pub mod traits;
 
+pub use clock::{Clock, FixedClock, SystemClock};
+pub use contribution_resolver::{ContributionResolver, InMemoryContributionResolver};
 pub use error::SdkError;
+pub use fencing_epochs::{AtomicEpochProvider, EpochProvider, EpochSnapshot, StaticEpochProvider};
 pub use rpc_tool::{
     RpcToolClient, RpcToolServer, ToolInvocationStream, ToolStreamEvent, default_handshake_info,
 };
+pub use stdio_server::{parse_connection_epoch, run_stdio_server};
+pub use terminal_text::{is_bidi_control, sanitize_terminal_text};
 pub use traits::{
-    CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, HttpBrokerStreamResponse, HttpCredentialBroker,
-    MemorySystem, Middleware, NoopProgressSink, ProgressReporter, ProgressSink, Provider,
-    SessionStore, Tool, ToolExecutionContext, TrajectoryObserver, TrustedApprovalChannel,
+    CancelSignal, DenyAllHostCapProxy, HostCapProxy, HostFsDirEntry, HostFsListRequest,
+    HostFsListResponse, HostFsReadRequest, HostFsReadResponse, HttpBrokerStreamResponse,
+    HttpCredentialBroker, MemorySystem, Middleware, NoopProgressSink, ProgressReporter,
+    ProgressSink, Provider, SessionStore, Tool, ToolExecutionContext, TrajectoryObserver,
+    TrustedApprovalChannel,
 };

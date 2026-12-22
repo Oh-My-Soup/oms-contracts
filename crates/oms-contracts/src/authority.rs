@@ -100,6 +100,35 @@ pub enum ExecutionContextScope {
     },
 }
 
+impl ExecutionContextScope {
+    /// Canonical deterministic key of this scope in the memory databases.
+    ///
+    /// Blob authorization in session storage uses the same key with the prefix `scope:`.
+    /// A project is identified by its fingerprint alone; the `label` is display metadata.
+    ///
+    /// The strings are stored, so they must not change. The grant database of `oms-store` has
+    /// its own `execution_context_key`, which writes a session as `session:<id>:<branch>`.
+    /// That format is also stored. Do not replace one with the other.
+    pub fn scope_key(&self) -> String {
+        match self {
+            Self::UserGlobal => "user_global".to_owned(),
+            Self::Profile { profile_id } => format!("profile:{profile_id}"),
+            Self::Project {
+                project_fingerprint,
+                ..
+            } => format!("project:{}", project_fingerprint.as_hex()),
+            Self::Session {
+                session_id,
+                branch_id,
+            } => format!(
+                "session:{}:branch:{}",
+                session_id.as_u64(),
+                branch_id.as_u64()
+            ),
+        }
+    }
+}
+
 /// Fine-grained constraints for brokered filesystem reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsConstraints {
@@ -310,4 +339,39 @@ pub struct HttpBrokerResponse {
     pub body: Vec<u8>,
     pub final_url: String,
     pub redirect_count: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_keys_match_the_stored_strings() {
+        let fingerprint = "0123456789abcdef".repeat(4);
+        for (scope, key) in [
+            (ExecutionContextScope::UserGlobal, "user_global".to_owned()),
+            (
+                ExecutionContextScope::Profile {
+                    profile_id: "work".to_owned(),
+                },
+                "profile:work".to_owned(),
+            ),
+            (
+                ExecutionContextScope::Project {
+                    project_fingerprint: ContentDigest::from_hex(&fingerprint).unwrap(),
+                    label: Some("/home/user/project".to_owned()),
+                },
+                format!("project:{fingerprint}"),
+            ),
+            (
+                ExecutionContextScope::Session {
+                    session_id: SessionId::new(12),
+                    branch_id: BranchId::new(3),
+                },
+                "session:12:branch:3".to_owned(),
+            ),
+        ] {
+            assert_eq!(scope.scope_key(), key);
+        }
+    }
 }

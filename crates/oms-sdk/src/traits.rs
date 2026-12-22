@@ -369,6 +369,31 @@ pub trait HostCapProxy: Send + Sync {
     async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError>;
 }
 
+/// Host capability proxy that denies every call with the same reason, for code that must run
+/// without host authority.
+#[derive(Debug, Clone, Copy)]
+pub struct DenyAllHostCapProxy {
+    reason: &'static str,
+}
+
+impl DenyAllHostCapProxy {
+    /// Create a proxy whose calls fail with [`SdkError::CapabilityDenied`] and this `reason`.
+    pub const fn new(reason: &'static str) -> Self {
+        Self { reason }
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for DenyAllHostCapProxy {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+}
+
 /// Streaming HTTP response returned by [`HttpCredentialBroker::execute_http_stream`].
 ///
 /// Response status and headers are returned immediately once the upstream server responds,

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/conformance",
     "crates/oms-contracts",
+    "crates/oms-provider-support",
     "crates/oms-sdk",
     "crates/oms-wire",
     "crates/oms-wit",

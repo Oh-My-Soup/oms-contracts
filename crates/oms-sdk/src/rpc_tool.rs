@@ -31,6 +31,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     error::SdkError,
+    fs_grant::{authorize_fs_list, authorize_fs_read, scrub_stale_epoch},
     traits::{
         CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
         HostFsReadRequest, HostFsReadResponse, ProgressReporter, ProgressSink, Tool,
@@ -712,156 +713,6 @@ impl Drop for RpcToolClient {
     }
 }
 
-const SCRUBBED_STALE_EPOCH_MESSAGE: &str = "stale authorization epoch";
-
-fn sanitize_host_call_error(err: &SdkError) -> (WireFaultCode, String) {
-    if matches!(err, SdkError::StaleEpoch(_)) {
-        return (
-            WireFaultCode::CapabilityDenied,
-            SCRUBBED_STALE_EPOCH_MESSAGE.to_owned(),
-        );
-    }
-    let msg = err.to_string();
-    if !matches!(err, SdkError::NotFound(_) | SdkError::InvalidArgument(_)) {
-        let lower = msg.to_ascii_lowercase();
-        if lower.contains("epoch fence")
-            || lower.contains("epoch mismatch")
-            || lower.contains("lease_epoch")
-            || lower.contains("policy_epoch")
-            || lower.contains("capability_epoch")
-            || lower.contains("stale epoch")
-            || lower.contains("stale_epoch")
-        {
-            return (
-                WireFaultCode::CapabilityDenied,
-                SCRUBBED_STALE_EPOCH_MESSAGE.to_owned(),
-            );
-        }
-    }
-    (err.to_wire_fault_code(), msg)
-}
-
-fn relative_path_within_prefix<'a>(
-    subpath: Option<&RelativeResourcePath>,
-    req_path: &'a RelativeResourcePath,
-) -> Option<&'a str> {
-    match subpath {
-        None => Some(req_path.as_str()),
-        Some(prefix) if prefix.is_root() => Some(req_path.as_str()),
-        Some(prefix) => {
-            let req = req_path.as_str();
-            let pref = prefix.as_str();
-            if req == pref {
-                Some("")
-            } else {
-                req.strip_prefix(pref)
-                    .and_then(|rest| rest.strip_prefix('/'))
-            }
-        }
-    }
-}
-
-fn matches_allowed_extension(path: &RelativeResourcePath, allowed_extensions: &[String]) -> bool {
-    if allowed_extensions.is_empty() {
-        return true;
-    }
-    let file_name = path.as_str().rsplit('/').next().unwrap_or("");
-    let Some(ext) = std::path::Path::new(file_name)
-        .extension()
-        .and_then(|extension| extension.to_str())
-    else {
-        return false;
-    };
-    if ext.is_empty() {
-        return false;
-    }
-    allowed_extensions.iter().any(|allowed| {
-        let normalized = allowed.strip_prefix('.').unwrap_or(allowed.as_str());
-        !normalized.is_empty() && ext.eq_ignore_ascii_case(normalized)
-    })
-}
-
-fn authorize_fs_read(
-    granted_capabilities: &[CapabilitySpec],
-    req_root: &ResourceHandleId,
-    req_path: &RelativeResourcePath,
-    req_max_bytes: u32,
-) -> Option<u32> {
-    for cap in granted_capabilities {
-        let CapabilitySpec::FsRead {
-            root_handle,
-            subpath,
-            constraints,
-        } = cap
-        else {
-            continue;
-        };
-
-        if root_handle != req_root {
-            continue;
-        }
-
-        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
-            continue;
-        };
-
-        if !constraints.allow_subdirectories && rel_below.contains('/') {
-            continue;
-        }
-
-        if !matches_allowed_extension(req_path, &constraints.allowed_extensions) {
-            continue;
-        }
-
-        if let Some(limit) = constraints.max_read_bytes {
-            // Reject over-budget reads AND zero-byte requests (which downstream proxies
-            // may treat as unlimited) before ever touching `HostCapProxy`.
-            if req_max_bytes == 0 || u64::from(req_max_bytes) > limit {
-                continue;
-            }
-        }
-
-        return Some(req_max_bytes);
-    }
-    None
-}
-
-fn authorize_fs_list(
-    granted_capabilities: &[CapabilitySpec],
-    req_root: &ResourceHandleId,
-    req_path: &RelativeResourcePath,
-) -> bool {
-    for cap in granted_capabilities {
-        let CapabilitySpec::FsRead {
-            root_handle,
-            subpath,
-            constraints,
-        } = cap
-        else {
-            continue;
-        };
-
-        if root_handle != req_root {
-            continue;
-        }
-
-        if !constraints.allow_list_dir {
-            continue;
-        }
-
-        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
-            continue;
-        };
-
-        if !constraints.allow_subdirectories && !rel_below.is_empty() {
-            continue;
-        }
-
-        return true;
-    }
-    false
-}
-
 #[expect(
     clippy::let_underscore_must_use,
     reason = "a reply fails only when the connection is closed or torn down, so no plugin is left to answer"
@@ -917,24 +768,24 @@ async fn dispatch_host_call(
             };
 
             // 3. Explicit granted_capabilities containment check BEFORE calling host_caps.
-            let Some(authorized_max_bytes) = authorize_fs_read(
+            if !authorize_fs_read(
                 &auth.granted_capabilities,
                 &root_handle,
                 &relative_path,
-                wire_req.max_bytes,
-            ) else {
+                u64::from(wire_req.max_bytes),
+            ) {
                 let _ = cb.reply_error(
                     WireFaultCode::CapabilityDenied,
                     "capability denied by host grant",
                 );
                 return;
-            };
+            }
 
             let req = HostFsReadRequest {
                 root_handle,
                 relative_path,
                 offset: wire_req.offset,
-                max_bytes: authorized_max_bytes,
+                max_bytes: wire_req.max_bytes,
                 lease_epoch: binding.lease_epoch,
                 policy_epoch: binding.policy_epoch,
                 capability_epoch: binding.capability_epoch,
@@ -950,8 +801,8 @@ async fn dispatch_host_call(
                 }
                 Ok(Err(err)) => {
                     // 4. Scrub stale-epoch / epoch-fence errors to eliminate live-epoch oracle.
-                    let (code, message) = sanitize_host_call_error(&err);
-                    let _ = cb.reply_error(code, message);
+                    let (error, message) = scrub_stale_epoch(err);
+                    let _ = cb.reply_error(error.to_wire_fault_code(), message);
                 }
                 Err(_) => {
                     let _ = cb.reply_error(
@@ -1013,8 +864,8 @@ async fn dispatch_host_call(
                 }
                 Ok(Err(err)) => {
                     // 4. Scrub stale-epoch / epoch-fence errors to eliminate live-epoch oracle.
-                    let (code, message) = sanitize_host_call_error(&err);
-                    let _ = cb.reply_error(code, message);
+                    let (error, message) = scrub_stale_epoch(err);
+                    let _ = cb.reply_error(error.to_wire_fault_code(), message);
                 }
                 Err(_) => {
                     let _ = cb.reply_error(
