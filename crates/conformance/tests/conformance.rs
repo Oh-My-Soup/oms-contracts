@@ -2762,6 +2762,9 @@ async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_befor
     for (idx, (label, binding, caps, args, expected_reply)) in denied_cases.into_iter().enumerate()
     {
         *last_err.lock().unwrap() = None;
+        // Windows drops a trailing dot, so `foo.` is no valid path there. Like `../a`, it is an
+        // invalid argument and never becomes a request that a grant could deny.
+        let is_invalid_path = cfg!(windows) && args["path"] == "foo.";
         let err = client
             .invoke_tool(ToolInvocation {
                 logical_call_id: LogicalCallId::new(100 + idx as u64),
@@ -2775,13 +2778,20 @@ async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_befor
             })
             .await
             .expect_err(&format!("case `{label}` MUST fail closed"));
-        assert!(
-            matches!(err, SdkError::CapabilityDenied(_)),
-            "case `{label}` expected CapabilityDenied, got {err:?}"
-        );
+        if is_invalid_path {
+            assert!(
+                matches!(err, SdkError::InvalidArgument(_)),
+                "case `{label}` expected InvalidArgument, got {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "case `{label}` expected CapabilityDenied, got {err:?}"
+            );
+        }
         assert_eq!(
             last_err.lock().unwrap().as_deref(),
-            Some(expected_reply),
+            (!is_invalid_path).then_some(expected_reply),
             "case `{label}` unexpected HostReply::Error"
         );
         assert_eq!(
