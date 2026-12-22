@@ -7,16 +7,16 @@
 //! 1. `fixture_1_anthropic_signed_replay_and_cross_provider_switch`:
 //!    Anthropic SSE capture with empty-text signed `thinking` + non-empty signed `thinking` +
 //!    `redacted_thinking` + signed `NativeCompaction` + unsorted `tool_changes` -> byte-exact
-//!    verbatim replay in Anthropic on Turn 2, AND clean mid-session switching to OpenAI or
+//!    verbatim replay in Anthropic on Turn 2, AND clean mid-session switching to `OpenAI` or
 //!    Google (plus compatibility-mismatched Anthropic) stripping foreign signed attachments
 //!    with zero encrypted/signed JSON garbage or reasoning plaintext leakage.
 //! 2. `fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback`:
 //!    >25-block multi-turn conversation + 16-tool parallel batch through `AnthropicMessagesProvider`,
-//!    verifying `ProjectionConstraints` (`cacheable_block_positions`, atomic exchange groups,
-//!    protected signed spans, warm prefix boundaries) and enforcing at most 4 `cache_control`
-//!    breakpoints placed at valid ~20-block lookback boundaries.
+//!    > verifying `ProjectionConstraints` (`cacheable_block_positions`, atomic exchange groups,
+//!    > protected signed spans, warm prefix boundaries) and enforcing at most 4 `cache_control`
+//!    > breakpoints placed at valid ~20-block lookback boundaries.
 //! 3. `fixture_3_openai_native_compaction_replace_prefix_vs_append_delta`:
-//!    OpenAI `AppendDelta` vs `ReplacePrefix` / `NativeCompaction` attachments coupled with
+//!    `OpenAI` `AppendDelta` vs `ReplacePrefix` / `NativeCompaction` attachments coupled with
 //!    `oms_kernel::plan_compaction`, stale pre-compaction continuation rejection, and expired
 //!    `Continuation` full-history fallback — zero duplicated prefix turns and zero plaintext
 //!    leakage of encrypted reasoning payloads.
@@ -36,6 +36,7 @@
 //!    `PromptPrefixFingerprint` and recomputes cache eligibility across all three providers.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -96,11 +97,11 @@ use tokio::sync::mpsc;
 struct RecordingHttpBroker {
     allowed_secrets: Option<BTreeSet<SecretHandleId>>,
     captured_requests: Mutex<Vec<HttpBrokerRequest>>,
-    queued_responses: Mutex<VecDeque<Result<HttpBrokerResponse, SdkError>>>,
+    queued_responses: Mutex<VecDeque<HttpBrokerResponse>>,
 }
 
 impl RecordingHttpBroker {
-    fn new(responses: Vec<Result<HttpBrokerResponse, SdkError>>) -> Self {
+    fn new(responses: Vec<HttpBrokerResponse>) -> Self {
         Self {
             allowed_secrets: None,
             captured_requests: Mutex::new(Vec::new()),
@@ -121,12 +122,12 @@ impl RecordingHttpBroker {
 #[async_trait]
 impl HttpCredentialBroker for RecordingHttpBroker {
     async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
-        if let Some(ref allowed) = self.allowed_secrets {
-            match req.secret_handle {
-                Some(ref h) if allowed.contains(h) => {}
-                Some(ref h) => {
+        if let Some(allowed) = &self.allowed_secrets {
+            match &req.secret_handle {
+                Some(handle) if allowed.contains(handle) => {}
+                Some(handle) => {
                     return Err(SdkError::CapabilityDenied(format!(
-                        "secret handle `{h}` is not authorized in this execution domain"
+                        "secret handle `{handle}` is not authorized in this execution domain"
                     )));
                 }
                 None => {
@@ -137,36 +138,37 @@ impl HttpCredentialBroker for RecordingHttpBroker {
             }
         }
         self.captured_requests.lock().unwrap().push(req);
-        self.queued_responses
+        Ok(self
+            .queued_responses
             .lock()
             .unwrap()
             .pop_front()
-            .expect("RecordingHttpBroker ran out of queued responses")
+            .expect("RecordingHttpBroker ran out of queued responses"))
     }
 }
 
-fn sse_response(final_url: &str, sse_body: &str) -> Result<HttpBrokerResponse, SdkError> {
+fn sse_response(final_url: &str, sse_body: &str) -> HttpBrokerResponse {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
-    Ok(HttpBrokerResponse {
+    HttpBrokerResponse {
         status: 200,
         headers,
         body: sse_body.as_bytes().to_vec(),
         final_url: final_url.to_owned(),
         redirect_count: 0,
-    })
+    }
 }
 
-fn json_response(final_url: &str, raw_json: &str) -> Result<HttpBrokerResponse, SdkError> {
+fn json_response(final_url: &str, raw_json: &str) -> HttpBrokerResponse {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "application/json".to_owned());
-    Ok(HttpBrokerResponse {
+    HttpBrokerResponse {
         status: 200,
         headers,
         body: raw_json.as_bytes().to_vec(),
         final_url: final_url.to_owned(),
         redirect_count: 0,
-    })
+    }
 }
 
 fn sample_tool(name: &str, required_arg: &str) -> ToolDescriptor {
@@ -266,9 +268,9 @@ fn count_wire_cache_breakpoints(body: &Value) -> (usize, Vec<String>) {
         }
     }
     if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
-        for (m, msg) in msgs.iter().enumerate() {
+        for (msg_index, msg) in msgs.iter().enumerate() {
             if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-                for (b, block) in blocks.iter().enumerate() {
+                for (block_index, block) in blocks.iter().enumerate() {
                     if block.get("cache_control").is_some() {
                         count += 1;
                         let ty = block
@@ -277,9 +279,11 @@ fn count_wire_cache_breakpoints(body: &Value) -> (usize, Vec<String>) {
                             .unwrap_or("unknown");
                         assert!(
                             matches!(ty, "text" | "image" | "tool_use" | "tool_result"),
-                            "cache_control placed on non-cacheable block `{ty}` at messages[{m}].content[{b}]"
+                            "cache_control placed on non-cacheable block `{ty}` at messages[{msg_index}].content[{block_index}]"
                         );
-                        locations.push(format!("messages[{m}].content[{b}]({ty})"));
+                        locations.push(format!(
+                            "messages[{msg_index}].content[{block_index}]({ty})"
+                        ));
                     }
                 }
             }
@@ -288,13 +292,14 @@ fn count_wire_cache_breakpoints(body: &Value) -> (usize, Vec<String>) {
     (count, locations)
 }
 
-fn digest_of_str(s: &str) -> Digest256 {
-    let hex = ContentDigest::sha256_of(s.as_bytes());
+fn digest_of_str(text: &str) -> Digest256 {
+    let hex = ContentDigest::sha256_of(text.as_bytes());
     let mut bytes = [0u8; 32];
-    for (i, chunk) in hex.as_hex().as_bytes().chunks_exact(2).enumerate() {
-        let hi = (chunk[0] as char).to_digit(16).unwrap() as u8;
-        let lo = (chunk[1] as char).to_digit(16).unwrap() as u8;
-        bytes[i] = (hi << 4) | lo;
+    for (byte, chunk) in bytes
+        .iter_mut()
+        .zip(hex.as_hex().as_bytes().as_chunks::<2>().0)
+    {
+        *byte = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
     }
     Digest256::from_bytes(&bytes)
 }
@@ -443,20 +448,20 @@ async fn fixture_1_anthropic_signed_replay_and_cross_provider_switch() {
     );
 
     // Empty-text signed thinking block MUST be retained in canonical assistant_content.
-    assert!(turn1_res.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(turn1_res.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Reasoning { text, signature: Some(sig) }
         if text.is_empty() && sig == empty_thinking_sig
     )));
     // Non-empty signed thinking block MUST be retained with reassembled signature.
-    assert!(turn1_res.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(turn1_res.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Reasoning { text, signature: Some(sig) }
         if text == "SECRET_ANTHROPIC_CHAIN_OF_THOUGHT: check Cargo.toml" && sig == &rich_thinking_sig
     )));
     // Redacted thinking block MUST be represented canonically as ContentBlock::Redacted (digest only).
-    assert!(turn1_res.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(turn1_res.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Redacted { reason, digest: Some(_) }
         if reason == "anthropic_redacted_thinking"
     )));
@@ -465,20 +470,20 @@ async fn fixture_1_anthropic_signed_replay_and_cross_provider_switch() {
     let has_signed = turn1_res
         .replay_attachments
         .iter()
-        .any(|a| a.replay_mode == ReplayMode::SignedBlock);
+        .any(|attachment| attachment.replay_mode == ReplayMode::SignedBlock);
     let has_compaction = turn1_res
         .replay_attachments
         .iter()
-        .any(|a| a.replay_mode == ReplayMode::NativeCompaction);
+        .any(|attachment| attachment.replay_mode == ReplayMode::NativeCompaction);
     let has_corr = turn1_res
         .replay_attachments
         .iter()
-        .any(|a| a.replay_mode == ReplayMode::CorrelationMetadata);
+        .any(|attachment| attachment.replay_mode == ReplayMode::CorrelationMetadata);
     assert!(has_signed && has_compaction && has_corr);
     assert_eq!(
         turn1_events
             .iter()
-            .filter(|e| matches!(e, ProviderEvent::ReplayAttachmentProduced(_)))
+            .filter(|event| matches!(event, ProviderEvent::ReplayAttachmentProduced(_)))
             .count(),
         3
     );
@@ -675,9 +680,7 @@ async fn fixture_1_anthropic_signed_replay_and_cross_provider_switch() {
 
     // 2C. Switch mid-session to Google Gemini (`GoogleGeminiProvider`):
     //     Pass the EXACT same canonical transcript + Anthropic `replay_attachments`!
-    let google_turn2_sse = concat!(
-        "data: {\"responseId\":\"gem_switched_02\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Switched cleanly to Google Gemini.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":110,\"candidatesTokenCount\":9,\"totalTokenCount\":119}}\n\n"
-    );
+    let google_turn2_sse = "data: {\"responseId\":\"gem_switched_02\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Switched cleanly to Google Gemini.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":110,\"candidatesTokenCount\":9,\"totalTokenCount\":119}}\n\n";
     let google_url = format!(
         "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
     );
@@ -744,8 +747,8 @@ async fn fixture_1_anthropic_signed_replay_and_cross_provider_switch() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["functionCall"]["name"] == "read_file"
-                && p["functionCall"]["id"] == "toolu_diff_01")
+            .any(|part| part["functionCall"]["name"] == "read_file"
+                && part["functionCall"]["id"] == "toolu_diff_01")
     );
     assert_eq!(contents[2]["role"], "user");
     assert!(
@@ -753,8 +756,8 @@ async fn fixture_1_anthropic_signed_replay_and_cross_provider_switch() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["functionResponse"]["name"] == "read_file"
-                && p["functionResponse"]["id"] == "toolu_diff_01")
+            .any(|part| part["functionResponse"]["name"] == "read_file"
+                && part["functionResponse"]["id"] == "toolu_diff_01")
     );
 
     // ZERO fake `thoughtSignature`, ZERO Anthropic signature bytes, ZERO encrypted/compaction leakage!
@@ -1126,7 +1129,7 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
     let covers_entry = |spans: &[SpanRange], id: u64| {
         spans
             .iter()
-            .any(|s| s.start_entry <= id && id <= s.end_entry)
+            .any(|span| span.start_entry <= id && id <= span.end_entry)
     };
     assert!(covers_entry(&constraints.protected_spans, 1));
     assert!(covers_entry(
@@ -1224,12 +1227,9 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
         assert_eq!(tr["tool_use_id"], format!("toolu_par16_{i:02}"));
     }
     assert_eq!(merged_tool_results[11]["is_error"], true);
-    assert!(
-        !merged_tool_results[11]["content"]
-            .as_str()
-            .unwrap()
-            .trim()
-            .is_empty()
+    assert_ne!(
+        merged_tool_results[11]["content"].as_str().unwrap().trim(),
+        ""
     );
 
     // 3. Pure Message-Only Exhaustion Sub-check (no system, no tools, 30 turns = 60 blocks):
@@ -1279,7 +1279,7 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
         .cache_plan
         .breakpoints
         .iter()
-        .map(|b| b.flat_block_position())
+        .map(|breakpoint| breakpoint.flat_block_position())
         .collect();
     assert_eq!(bare_positions.len(), 4);
     for pair in bare_positions.windows(2) {
@@ -1404,10 +1404,13 @@ async fn fixture_3_openai_native_compaction_replace_prefix_vs_append_delta() {
     assert!(
         res1.replay_attachments
             .iter()
-            .any(|a| a.replay_mode == ReplayMode::AppendDelta && a.covered_entries == vec![1, 2])
+            .any(
+                |attachment| attachment.replay_mode == ReplayMode::AppendDelta
+                    && attachment.covered_entries == vec![1, 2]
+            )
     );
-    assert!(res1.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(res1.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Reasoning { text, signature: Some(sig) }
         if text == "ENCRYPTED_REASONING_T1_SUMMARY_DO_NOT_LEAK"
             && sig == "gAAAAAB_OPENAI_ENCRYPTED_REASONING_T1_CIPHERTEXT"
@@ -1609,7 +1612,7 @@ async fn fixture_3_openai_native_compaction_replace_prefix_vs_append_delta() {
         oa_constraints
             .protected_spans
             .iter()
-            .any(|s| s.start_entry <= 10 && 10 <= s.end_entry),
+            .any(|span| span.start_entry <= 10 && 10 <= span.end_entry),
         "OpenAI ProjectionConstraints MUST protect compatible NativeCompaction span: {:?}",
         oa_constraints.protected_spans
     );

@@ -54,7 +54,7 @@ pub fn default_handshake_info(
         trust_class: trust_class_to_wire(trust_class) as i32,
         supported_slots: supported_slots
             .iter()
-            .map(|s| s.slot_name().to_owned())
+            .map(|slot| slot.slot_name().to_owned())
             .collect(),
         max_frame_bytes: limits.max_frame_bytes,
         initial_window_bytes: limits.initial_stream_window_bytes,
@@ -137,10 +137,10 @@ impl HostCapProxy for RpcHostCapProxy {
                 entries: resp
                     .entries
                     .into_iter()
-                    .map(|e| HostFsDirEntry {
-                        name: e.name,
-                        is_dir: e.is_dir,
-                        byte_size: e.byte_size,
+                    .map(|entry| HostFsDirEntry {
+                        name: entry.name,
+                        is_dir: entry.is_dir,
+                        byte_size: entry.byte_size,
                     })
                     .collect(),
                 truncated: resp.truncated,
@@ -266,16 +266,24 @@ impl RpcToolServer {
             });
             active_tasks.push(handle);
             // Prune completed task handles to prevent unbounded Vec growth on long-lived plugins.
-            active_tasks.retain(|h| !h.is_finished());
+            active_tasks.retain(|task| !task.is_finished());
         }
 
-        for h in active_tasks {
-            let _ = h.await;
+        for task in active_tasks {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the connection is closed, so a panicked handler has no invocation left to report to"
+            )]
+            let _ = task.await;
         }
         Ok(())
     }
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "sending an outcome fails only when the connection is closed or torn down, so no host is left to tell"
+)]
 async fn handle_inbound_invocation(
     inv: InboundInvocation,
     tools: Arc<HashMap<String, Arc<dyn Tool>>>,
@@ -293,14 +301,14 @@ async fn handle_inbound_invocation(
     match inv.open().payload.clone() {
         Some(open::Payload::ToolList(_)) => {
             let mut wire_tools = Vec::with_capacity(tools.len());
-            let mut sorted_keys: Vec<&String> = tools.keys().collect();
-            sorted_keys.sort();
-            for key in sorted_keys {
-                let desc = tools[key].descriptor();
+            let mut sorted_tools: Vec<(&String, &Arc<dyn Tool>)> = tools.iter().collect();
+            sorted_tools.sort_by_key(|(tool_id, _)| *tool_id);
+            for (_, tool) in sorted_tools {
+                let desc = tool.descriptor();
                 match tool_descriptor_to_wire(&desc) {
                     Ok(w) => wire_tools.push(w),
-                    Err(e) => {
-                        let _ = inv.fail(WireFaultCode::InternalError, e.to_string());
+                    Err(error) => {
+                        let _ = inv.fail(WireFaultCode::InternalError, error.to_string());
                         return;
                     }
                 }
@@ -316,9 +324,9 @@ async fn handle_inbound_invocation(
 
         Some(open::Payload::ToolInvoke(wire_invoke)) => {
             let domain_inv = match tool_invocation_from_wire(&wire_invoke) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = inv.fail(WireFaultCode::InvalidArgument, e.to_string());
+                Ok(invocation) => invocation,
+                Err(error) => {
+                    let _ = inv.fail(WireFaultCode::InvalidArgument, error.to_string());
                     return;
                 }
             };
@@ -359,8 +367,8 @@ async fn handle_inbound_invocation(
                                         })
                                         .await;
                                 }
-                                Err(e) => {
-                                    let _ = inv.fail(WireFaultCode::InternalError, e.to_string());
+                                Err(error) => {
+                                    let _ = inv.fail(WireFaultCode::InternalError, error.to_string());
                                 }
                             }
                         }
@@ -369,7 +377,7 @@ async fn handle_inbound_invocation(
                         }
                     }
                 }
-                _ = inv.cancelled() => {
+                () = inv.cancelled() => {
                     cancel_tx.send_replace(true);
                     let _ = inv.send_cancel_ack(
                         WireNonExecutionProof::None,
@@ -426,7 +434,7 @@ impl ActiveInvocationGuard {
         let mut guard = self
             .active_invocations
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(&self.request_id);
     }
 }
@@ -469,8 +477,8 @@ impl ToolInvocationStream {
                 return None;
             };
             match ev {
-                InvocationEvent::Data(data) => match data.payload {
-                    Some(data::Payload::ToolProgress(tp)) => {
+                InvocationEvent::Data(data) => {
+                    if let Some(data::Payload::ToolProgress(tp)) = data.payload {
                         return Some(ToolStreamEvent::Progress {
                             update: ToolProgressUpdate {
                                 logical_call_id: LogicalCallId::new(tp.logical_call_id),
@@ -482,8 +490,7 @@ impl ToolInvocationStream {
                             chunk: tp.chunk,
                         });
                     }
-                    _ => continue,
-                },
+                }
                 InvocationEvent::Terminal(res) => {
                     self.auth_guard.remove_now();
                     let mapped = match res {
@@ -498,7 +505,7 @@ impl ToolInvocationStream {
                         Err(WireError::RemoteFault { code, message }) => {
                             Err(SdkError::from_wire_fault(code, message))
                         }
-                        Err(e) => Err(SdkError::Wire(e)),
+                        Err(error) => Err(SdkError::Wire(error)),
                     };
                     return Some(ToolStreamEvent::Terminal(mapped));
                 }
@@ -643,6 +650,11 @@ impl RpcToolClient {
 
     /// Invoke a tool and return a streaming handle yielding ordered progress updates and
     /// the single terminal [`ToolOutput`] outcome (plus priority `cancel()` support).
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public API that callers in other crates await"
+    )]
     pub async fn invoke_tool_streaming(
         &self,
         invocation: ToolInvocation,
@@ -662,7 +674,7 @@ impl RpcToolClient {
             let mut active = self
                 .active_invocations
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let handle = self.endpoint.open_invocation(open)?;
             active.insert(handle.request_id(), auth);
             handle
@@ -679,7 +691,7 @@ impl RpcToolClient {
     pub fn shutdown(&self) {
         self.active_invocations
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.endpoint.shutdown();
     }
@@ -689,7 +701,7 @@ impl Drop for RpcToolClient {
     fn drop(&mut self) {
         self.active_invocations
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.endpoint.shutdown();
         if let Some(handle) = self.callback_dispatcher.take() {
@@ -754,7 +766,7 @@ fn matches_allowed_extension(path: &RelativeResourcePath, allowed_extensions: &[
     let file_name = path.as_str().rsplit('/').next().unwrap_or("");
     let Some(ext) = std::path::Path::new(file_name)
         .extension()
-        .and_then(|e| e.to_str())
+        .and_then(|extension| extension.to_str())
     else {
         return false;
     };
@@ -848,6 +860,10 @@ fn authorize_fs_list(
     false
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a reply fails only when the connection is closed or torn down, so no plugin is left to answer"
+)]
 async fn dispatch_host_call(
     cb: IncomingHostCall,
     host_caps: Arc<dyn HostCapProxy>,
@@ -855,11 +871,13 @@ async fn dispatch_host_call(
     callback_deadline: std::time::Duration,
 ) {
     // 1. Fail closed on orphan, post-completion, or cancelled parent invocations.
-    let auth = if !cb.is_parent_active() {
-        None
-    } else {
-        let guard = active_invocations.lock().unwrap_or_else(|e| e.into_inner());
+    let auth = if cb.is_parent_active() {
+        let guard = active_invocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(&cb.parent_request_id()).cloned()
+    } else {
+        None
     };
     let Some(auth) = auth else {
         let _ = cb.reply_error(
@@ -882,16 +900,16 @@ async fn dispatch_host_call(
     match cb.call().payload.clone() {
         Some(host_call::Payload::FsRead(wire_req)) => {
             let root_handle = match ResourceHandleId::new(wire_req.root_handle) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = cb.reply_error(WireFaultCode::CapabilityDenied, e.to_string());
+                Ok(handle) => handle,
+                Err(error) => {
+                    let _ = cb.reply_error(WireFaultCode::CapabilityDenied, error.to_string());
                     return;
                 }
             };
             let relative_path = match RelativeResourcePath::parse(&wire_req.relative_path) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = cb.reply_error(WireFaultCode::CapabilityDenied, e.to_string());
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = cb.reply_error(WireFaultCode::CapabilityDenied, error.to_string());
                     return;
                 }
             };
@@ -944,16 +962,16 @@ async fn dispatch_host_call(
 
         Some(host_call::Payload::FsList(wire_req)) => {
             let root_handle = match ResourceHandleId::new(wire_req.root_handle) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = cb.reply_error(WireFaultCode::CapabilityDenied, e.to_string());
+                Ok(handle) => handle,
+                Err(error) => {
+                    let _ = cb.reply_error(WireFaultCode::CapabilityDenied, error.to_string());
                     return;
                 }
             };
             let relative_path = match RelativeResourcePath::parse(&wire_req.relative_path) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = cb.reply_error(WireFaultCode::CapabilityDenied, e.to_string());
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = cb.reply_error(WireFaultCode::CapabilityDenied, error.to_string());
                     return;
                 }
             };
@@ -982,10 +1000,10 @@ async fn dispatch_host_call(
                         entries: resp
                             .entries
                             .into_iter()
-                            .map(|e| proto::HostFsDirEntry {
-                                name: e.name,
-                                is_dir: e.is_dir,
-                                byte_size: e.byte_size,
+                            .map(|entry| proto::HostFsDirEntry {
+                                name: entry.name,
+                                is_dir: entry.is_dir,
+                                byte_size: entry.byte_size,
                             })
                             .collect(),
                         truncated: resp.truncated,

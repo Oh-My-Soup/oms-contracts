@@ -139,26 +139,26 @@ macro_rules! define_bounded_string_id {
         impl $name {
             /// Create a validated non-empty, bounded string identifier.
             pub fn new(value: impl Into<String>) -> Result<Self, ContractError> {
-                let s = value.into();
-                if s.is_empty() {
+                let id = value.into();
+                if id.is_empty() {
                     return Err(ContractError::InvalidIdentifier {
                         field: $field,
                         reason: "must not be empty".to_owned(),
                     });
                 }
-                if s.len() > MAX_BOUNDED_ID_LEN {
+                if id.len() > MAX_BOUNDED_ID_LEN {
                     return Err(ContractError::InvalidIdentifier {
                         field: $field,
-                        reason: format!("length {} exceeds max {}", s.len(), MAX_BOUNDED_ID_LEN),
+                        reason: format!("length {} exceeds max {}", id.len(), MAX_BOUNDED_ID_LEN),
                     });
                 }
-                if s.bytes().any(|b| b == 0) {
+                if id.bytes().any(|byte| byte == 0) {
                     return Err(ContractError::InvalidIdentifier {
                         field: $field,
                         reason: "must not contain NUL bytes".to_owned(),
                     });
                 }
-                Ok(Self(s))
+                Ok(Self(id))
             }
 
             /// Borrow the underlying string slice.
@@ -226,7 +226,7 @@ define_bounded_string_id!(
     "provider_call_id"
 );
 define_bounded_string_id!(
-    /// Provider-assigned native item ID (e.g. OpenAI Responses item ID).
+    /// Provider-assigned native item ID (e.g. `OpenAI` Responses item ID).
     ProviderItemId,
     "provider_item_id"
 );
@@ -269,7 +269,10 @@ fn validate_sha256_hex(hex: &str) -> Result<String, ContractError> {
             hex.len()
         )));
     }
-    if !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if !hex
+        .bytes()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(ContractError::InvalidDigest(
             "digest must contain only lowercase hexadecimal characters [0-9a-f]".to_owned(),
         ));
@@ -282,6 +285,10 @@ fn sha256_hex_of(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "writing into a String cannot fail"
+        )]
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
@@ -392,38 +399,38 @@ impl RelativeResourcePath {
 
     /// Validate and construct a relative resource path.
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, ContractError> {
-        let s = raw.as_ref();
-        if s.is_empty() {
+        let path = raw.as_ref();
+        if path.is_empty() {
             return Ok(Self(String::new()));
         }
-        if s.len() > Self::MAX_LEN {
+        if path.len() > Self::MAX_LEN {
             return Err(ContractError::InvalidRelativePath(format!(
                 "path length {} exceeds max {}",
-                s.len(),
+                path.len(),
                 Self::MAX_LEN
             )));
         }
-        if s.bytes().any(|b| b == 0) {
+        if path.bytes().any(|byte| byte == 0) {
             return Err(ContractError::InvalidRelativePath(
                 "path must not contain NUL bytes".to_owned(),
             ));
         }
-        if s.starts_with('/') {
+        if path.starts_with('/') {
             return Err(ContractError::InvalidRelativePath(
                 "absolute paths starting with `/` are forbidden".to_owned(),
             ));
         }
-        if s.contains('\\') {
+        if path.contains('\\') {
             return Err(ContractError::InvalidRelativePath(
                 "backslashes `\\` are forbidden; use `/` separators".to_owned(),
             ));
         }
-        if s.as_bytes().get(1) == Some(&b':') && s.as_bytes()[0].is_ascii_alphabetic() {
+        if matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
             return Err(ContractError::InvalidRelativePath(
                 "drive-qualified paths are forbidden".to_owned(),
             ));
         }
-        for segment in s.split('/') {
+        for segment in path.split('/') {
             if segment.is_empty() {
                 return Err(ContractError::InvalidRelativePath(
                     "empty path segments (`//` or trailing `/`) are forbidden".to_owned(),
@@ -435,7 +442,7 @@ impl RelativeResourcePath {
                 )));
             }
         }
-        Ok(Self(s.to_owned()))
+        Ok(Self(path.to_owned()))
     }
 
     /// Borrow the validated relative path string (empty string means handle root).
@@ -450,7 +457,7 @@ impl RelativeResourcePath {
 
     /// Iterate over validated path segments.
     pub fn segments(&self) -> impl Iterator<Item = &str> {
-        self.0.split('/').filter(|s| !s.is_empty())
+        self.0.split('/').filter(|segment| !segment.is_empty())
     }
 }
 

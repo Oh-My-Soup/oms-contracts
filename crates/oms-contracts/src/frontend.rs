@@ -162,6 +162,10 @@ pub enum HostUiResponse {
 /// `oms-kernel::authority`, automatically invalidating any prior approval!
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "proposal", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the public `ContributePrompt` payload would break other crates"
+)]
 pub enum MiddlewareProposal {
     AllowUnchanged,
     RewriteToolArguments {

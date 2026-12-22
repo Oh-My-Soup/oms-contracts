@@ -6,6 +6,8 @@
 
 /// Generated Protobuf types from `proto/oms_rpc_v1.proto`.
 pub mod proto {
+    #![allow(clippy::doc_markdown, reason = "generated code")]
+
     include!(concat!(env!("OUT_DIR"), "/oms.rpc.v1.rs"));
 }
 

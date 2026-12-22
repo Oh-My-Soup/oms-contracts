@@ -112,7 +112,7 @@ impl ModuleManifest {
     /// Parse and validate an `oms-module.toml` document.
     pub fn from_toml_str(input: &str) -> Result<Self, ContractError> {
         let manifest: Self =
-            toml::from_str(input).map_err(|e| ContractError::TomlError(e.to_string()))?;
+            toml::from_str(input).map_err(|error| ContractError::TomlError(error.to_string()))?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -120,7 +120,7 @@ impl ModuleManifest {
     /// Serialize this manifest to canonical TOML text.
     pub fn to_toml_string(&self) -> Result<String, ContractError> {
         self.validate()?;
-        toml::to_string_pretty(self).map_err(|e| ContractError::TomlError(e.to_string()))
+        toml::to_string_pretty(self).map_err(|error| ContractError::TomlError(error.to_string()))
     }
 
     /// Enforce structural, security-boundary, and WIT-bounded list invariants.
@@ -158,7 +158,10 @@ impl ModuleManifest {
         if matches!(
             self.transport,
             ModuleTransport::NativeRpcStdio | ModuleTransport::NativeRpcSocket
-        ) && self.entrypoint.as_ref().is_some_and(|p| p.is_root())
+        ) && self
+            .entrypoint
+            .as_ref()
+            .is_some_and(RelativeResourcePath::is_root)
         {
             return Err(ContractError::InvalidManifest(
                 "native RPC entrypoint must not be the empty root path".to_owned(),

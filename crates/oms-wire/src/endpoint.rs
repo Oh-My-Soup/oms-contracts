@@ -97,13 +97,19 @@ struct InboundStreamState {
 }
 
 struct OutboundCallbackState {
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "records which invocation issued the callback; no code reads it"
+    )]
     parent_request_id: u64,
     reply_tx: Option<oneshot::Sender<Result<proto::HostReply, WireError>>>,
 }
 
 struct InboundCallbackState {
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "records which invocation the callback belongs to; no code reads it"
+    )]
     parent_request_id: u64,
 }
 
@@ -140,10 +146,12 @@ struct EndpointInner {
 
 impl EndpointInner {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, EndpointState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn allocate_request_id(&self, st: &mut EndpointState) -> Result<u64, WireError> {
+    fn allocate_request_id(st: &mut EndpointState) -> Result<u64, WireError> {
         let id = st.next_request_id;
         st.next_request_id = id
             .checked_add(2)
@@ -155,7 +163,7 @@ impl EndpointInner {
         match self.control_tx.try_send(env) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.teardown(WireError::ControlQueueBackpressure, false);
+                self.teardown(&WireError::ControlQueueBackpressure, false);
                 Err(WireError::ControlQueueBackpressure)
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -171,7 +179,7 @@ impl EndpointInner {
 
     /// Record a best-effort fatal `Fault` frame for the writer to attempt flushing,
     /// then immediately tear down local state without waiting for peer cooperation.
-    fn fault_and_teardown(&self, request_id: u64, err: WireError) {
+    fn fault_and_teardown(&self, request_id: u64, err: &WireError) {
         let code = err.to_fault_code();
         let fault_env = Envelope {
             connection_epoch: self.connection_epoch.as_u64(),
@@ -186,7 +194,10 @@ impl EndpointInner {
             })),
         };
         {
-            let mut slot = self.final_fault.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = self
+                .final_fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if slot.is_none() {
                 *slot = Some(fault_env);
             }
@@ -198,7 +209,7 @@ impl EndpointInner {
     ///
     /// Drains every open outbound stream and outbound callback and synthesizes
     /// **exactly one** local terminal outcome for each without waiting for the peer.
-    fn teardown(&self, reason: WireError, allow_best_effort_fault_flush: bool) {
+    fn teardown(&self, reason: &WireError, allow_best_effort_fault_flush: bool) {
         let (outbound_streams, outbound_callbacks, inbound_notifies) = {
             let mut st = self.lock_state();
             if st.closed.is_some() {
@@ -213,24 +224,41 @@ impl EndpointInner {
             let notifies: Vec<_> = st
                 .inbound_streams
                 .drain()
-                .map(|(_, s)| (s.cancel_notify, s.window_notify, s.data_drained_notify))
+                .map(|(_, stream)| {
+                    (
+                        stream.cancel_notify,
+                        stream.window_notify,
+                        stream.data_drained_notify,
+                    )
+                })
                 .collect();
             st.inbound_callbacks.clear();
             (streams, callbacks, notifies)
         };
 
         if !allow_best_effort_fault_flush {
-            let mut slot = self.final_fault.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = self
+                .final_fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
 
         // Wake reader, writer, and any deadline watchdogs immediately.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the send fails only when every listener has exited, so there is nobody to wake"
+        )]
         let _ = self.shutdown_tx.send(true);
 
         // Deliver EXACTLY ONE local terminal outcome to every open outbound stream.
         for (_, mut stream) in outbound_streams {
             drop(stream.data_tx.take());
             if let Some(tx) = stream.terminal_tx.take() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the send fails only when the invocation handle was dropped"
+                )]
                 let _ = tx.send(Err(reason.clone()));
             }
             resolve_cancel_result(&stream.cancel_result_tx, Err(reason.clone()));
@@ -240,6 +268,10 @@ impl EndpointInner {
         // Deliver EXACTLY ONE local terminal outcome to every open outbound callback.
         for (_, mut cb) in outbound_callbacks {
             if let Some(tx) = cb.reply_tx.take() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the send fails only when the callback caller stopped waiting"
+                )]
                 let _ = tx.send(Err(reason.clone()));
             }
         }
@@ -278,6 +310,10 @@ impl EndpointInner {
                     credit_bytes: credit,
                 })),
             };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a failed enqueue means the endpoint is closed or was just torn down, which every stream observes"
+            )]
             let _ = self.enqueue_control_nonblocking(env);
         }
     }
@@ -408,13 +444,13 @@ impl RpcEndpoint {
                 "Hello frame must use request_id = 0".into(),
             ));
         }
-        let peer_info = match peer_env.body {
-            Some(Body::Hello(proto::Hello { info: Some(info) })) => info,
-            _ => {
-                return Err(WireError::ProtocolViolation(
-                    "first frame must be Hello with HandshakeInfo".into(),
-                ));
-            }
+        let Some(Body::Hello(proto::Hello {
+            info: Some(peer_info),
+        })) = peer_env.body
+        else {
+            return Err(WireError::ProtocolViolation(
+                "first frame must be Hello with HandshakeInfo".into(),
+            ));
         };
 
         if peer_info.wire_protocol_version != RPC_PROTOCOL_WIRE_VERSION {
@@ -493,7 +529,7 @@ impl RpcEndpoint {
     pub fn take_incoming_invocations(&self) -> Option<mpsc::Receiver<InboundInvocation>> {
         self.incoming_invocations_rx
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
 
@@ -501,7 +537,7 @@ impl RpcEndpoint {
     pub fn take_incoming_callbacks(&self) -> Option<mpsc::Receiver<IncomingHostCall>> {
         self.incoming_callbacks_rx
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
 
@@ -548,7 +584,7 @@ impl RpcEndpoint {
     /// Initiate a clean local shutdown (synthesizing terminal outcomes for any open streams).
     pub fn shutdown(&self) {
         self.inner
-            .teardown(WireError::ConnectionClosed("local shutdown".into()), false);
+            .teardown(&WireError::ConnectionClosed("local shutdown".into()), false);
     }
 
     /// Open a new outbound RPC invocation stream (Host -> Plugin).
@@ -585,7 +621,7 @@ impl RpcEndpoint {
                     max: self.inner.limits.max_concurrent_invocations,
                 });
             }
-            let req_id = self.inner.allocate_request_id(&mut st)?;
+            let req_id = EndpointInner::allocate_request_id(&mut st)?;
             st.outbound_streams.insert(
                 req_id,
                 OutboundStreamState {
@@ -623,9 +659,9 @@ impl RpcEndpoint {
         let deadline = self.inner.deadlines.invocation_deadline;
         tokio::spawn(async move {
             tokio::select! {
-                _ = done_notify.notified() => {}
+                () = done_notify.notified() => {}
                 _ = watchdog_shutdown.changed() => {}
-                _ = tokio::time::sleep(deadline) => {
+                () = tokio::time::sleep(deadline) => {
                     let still_open = {
                         let st = watchdog_inner.lock_state();
                         st.closed.is_none() && st.outbound_streams.contains_key(&request_id)
@@ -633,7 +669,7 @@ impl RpcEndpoint {
                     if still_open {
                         watchdog_inner.fault_and_teardown(
                             request_id,
-                            WireError::InvocationDeadlineExceeded { request_id },
+                            &WireError::InvocationDeadlineExceeded { request_id },
                         );
                     }
                 }
@@ -654,13 +690,13 @@ impl RpcEndpoint {
 impl Drop for RpcEndpoint {
     fn drop(&mut self) {
         self.inner.teardown(
-            WireError::ConnectionClosed("endpoint dropped".into()),
+            &WireError::ConnectionClosed("endpoint dropped".into()),
             false,
         );
         if let Some(handle) = self
             .reader_task
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
             handle.abort();
@@ -668,7 +704,7 @@ impl Drop for RpcEndpoint {
         if let Some(handle) = self
             .writer_task
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
             handle.abort();
@@ -739,15 +775,16 @@ impl InvocationCancelHandle {
             }
         };
 
-        match tokio::time::timeout(self.inner.deadlines.cancel_deadline, wait_fut).await {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                let err = WireError::CancelDeadlineExceeded {
-                    request_id: self.request_id,
-                };
-                self.inner.fault_and_teardown(self.request_id, err.clone());
-                Err(err)
-            }
+        if let Ok(outcome) =
+            tokio::time::timeout(self.inner.deadlines.cancel_deadline, wait_fut).await
+        {
+            outcome
+        } else {
+            let err = WireError::CancelDeadlineExceeded {
+                request_id: self.request_id,
+            };
+            self.inner.fault_and_teardown(self.request_id, &err);
+            Err(err)
         }
     }
 }
@@ -821,26 +858,23 @@ impl InvocationHandle {
         tokio::select! {
             biased;
             maybe_data = self.data_rx.recv() => {
-                match maybe_data {
-                    Some((data, charge)) => {
-                        self.inner.release_received_bytes(self.request_id, charge, true);
-                        Some(InvocationEvent::Data(data))
-                    }
-                    None => {
-                        // Data channel closed (Finish or teardown dropped sender); await terminal outcome.
-                        let term_rx = self.terminal_rx.take()?;
-                        let result = match term_rx.await {
-                            Ok(res) => res,
-                            Err(_) => Err(self
-                                .inner
-                                .lock_state()
-                                .closed
-                                .clone()
-                                .unwrap_or_else(|| WireError::ConnectionClosed("stream dropped".into()))),
-                        };
-                        self.terminated = true;
-                        Some(InvocationEvent::Terminal(result))
-                    }
+                if let Some((data, charge)) = maybe_data {
+                    self.inner.release_received_bytes(self.request_id, charge, true);
+                    Some(InvocationEvent::Data(data))
+                } else {
+                    // Data channel closed (Finish or teardown dropped sender); await terminal outcome.
+                    let term_rx = self.terminal_rx.take()?;
+                    let result = match term_rx.await {
+                        Ok(res) => res,
+                        Err(_) => Err(self
+                            .inner
+                            .lock_state()
+                            .closed
+                            .clone()
+                            .unwrap_or_else(|| WireError::ConnectionClosed("stream dropped".into()))),
+                    };
+                    self.terminated = true;
+                    Some(InvocationEvent::Terminal(result))
                 }
             }
             term_res = term_rx => {
@@ -949,6 +983,10 @@ impl Drop for InvocationHandle {
                     reason: "invocation handle dropped before completion".into(),
                 })),
             };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cancel while dropping the handle; the stream is already removed locally"
+            )]
             let _ = self.inner.control_tx.try_send(cancel_env);
         }
     }
@@ -987,8 +1025,7 @@ impl InboundInvocation {
         }
         st.inbound_streams
             .get(&self.request_id)
-            .map(|s| s.cancelled)
-            .unwrap_or(true)
+            .is_none_or(|stream| stream.cancelled)
     }
 
     /// Clone a lightweight handle usable from background progress/callback helpers inside a tool.
@@ -1013,7 +1050,7 @@ impl InboundInvocation {
                 return;
             }
             tokio::select! {
-                _ = notified => {
+                () = notified => {
                     if self.is_cancelled() {
                         return;
                     }
@@ -1078,14 +1115,13 @@ impl InboundInvocation {
                     }
                     st.inbound_streams
                         .get(&self.request_id)
-                        .map(|s| s.pending_data_in_queue)
-                        .unwrap_or(0)
+                        .map_or(0, |stream| stream.pending_data_in_queue)
                 };
                 if pending == 0 {
                     return Ok(());
                 }
                 tokio::select! {
-                    _ = &mut notified => {}
+                    () = &mut notified => {}
                     _ = shutdown_rx.changed() => {
                         let reason = self
                             .inner
@@ -1102,7 +1138,8 @@ impl InboundInvocation {
         tokio::time::timeout(self.inner.deadlines.write_deadline, drain_fut)
             .await
             .map_err(|_| {
-                self.inner.teardown(WireError::WriteDeadlineExceeded, false);
+                self.inner
+                    .teardown(&WireError::WriteDeadlineExceeded, false);
                 WireError::WriteDeadlineExceeded
             })??;
 
@@ -1183,8 +1220,7 @@ impl InboundInvocationContext {
         }
         st.inbound_streams
             .get(&self.request_id)
-            .map(|s| s.cancelled)
-            .unwrap_or(true)
+            .is_none_or(|stream| stream.cancelled)
     }
 
     pub async fn cancelled(&self) {
@@ -1198,7 +1234,7 @@ impl InboundInvocationContext {
                 return;
             }
             tokio::select! {
-                _ = notified => {
+                () = notified => {
                     if self.is_cancelled() {
                         return;
                     }
@@ -1216,7 +1252,6 @@ impl InboundInvocationContext {
     pub async fn send_data(&self, data: proto::Data) -> Result<(), WireError> {
         let charge = data_charge_bytes(&data);
         let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
-        let mut data_opt = Some(data);
 
         tokio::time::timeout(self.inner.deadlines.write_deadline, async {
             loop {
@@ -1246,8 +1281,8 @@ impl InboundInvocationContext {
                     }
 
                     tokio::select! {
-                        _ = &mut win_notified => {}
-                        _ = &mut cancel_notified => {
+                        () = &mut win_notified => {}
+                        () = &mut cancel_notified => {
                             return Err(WireError::ConnectionClosed("invocation cancelled".into()));
                         }
                         _ = shutdown_rx.changed() => {
@@ -1282,7 +1317,7 @@ impl InboundInvocationContext {
 
                 let permit = tokio::select! {
                     biased;
-                    _ = &mut cancel_notified => {
+                    () = &mut cancel_notified => {
                         return Err(WireError::ConnectionClosed("invocation cancelled".into()));
                     }
                     _ = shutdown_rx.changed() => {
@@ -1333,7 +1368,6 @@ impl InboundInvocationContext {
                 stream.next_send_seq = next_seq;
                 stream.pending_data_in_queue += 1;
 
-                let data = data_opt.take().expect("data moved exactly once");
                 let env = Envelope {
                     connection_epoch: self.inner.connection_epoch.as_u64(),
                     request_id: self.request_id,
@@ -1348,7 +1382,7 @@ impl InboundInvocationContext {
         })
         .await
         .map_err(|_| {
-            self.inner.teardown(WireError::WriteDeadlineExceeded, false);
+            self.inner.teardown(&WireError::WriteDeadlineExceeded, false);
             WireError::WriteDeadlineExceeded
         })?
     }
@@ -1389,7 +1423,7 @@ impl InboundInvocationContext {
                     max: self.inner.limits.max_concurrent_callbacks,
                 });
             }
-            let id = self.inner.allocate_request_id(&mut st)?;
+            let id = EndpointInner::allocate_request_id(&mut st)?;
             st.outbound_callbacks.insert(
                 id,
                 OutboundCallbackState {
@@ -1430,7 +1464,7 @@ impl InboundInvocationContext {
                 let err = WireError::CallbackDeadlineExceeded {
                     request_id: cb_req_id,
                 };
-                self.inner.fault_and_teardown(cb_req_id, err.clone());
+                self.inner.fault_and_teardown(cb_req_id, &err);
                 Err(err)
             }
         }
@@ -1467,7 +1501,7 @@ impl IncomingHostCall {
             && st
                 .outbound_streams
                 .get(&self.parent_request_id)
-                .is_some_and(|s| !s.cancelled)
+                .is_some_and(|stream| !stream.cancelled)
     }
 
     /// Reply to this `HostCall` over the reserved priority control channel.
@@ -1535,11 +1569,15 @@ async fn run_writer_task<W>(
             _ = shutdown_rx.changed() => {
                 // Best-effort bounded flush of a single terminal Fault if available.
                 let fault_opt = {
-                    let mut slot = inner.final_fault.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut slot = inner.final_fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     slot.take()
                 };
                 if let Some(fault_env) = fault_opt {
                     let bounded = inner.deadlines.write_deadline.min(Duration::from_millis(100));
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort fault flush; the endpoint is already torn down"
+                    )]
                     let _ = tokio::time::timeout(
                         bounded,
                         write_frame(&mut writer, &fault_env, inner.effective_max_frame_bytes),
@@ -1593,12 +1631,12 @@ async fn run_writer_task<W>(
         match write_res {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
-                inner.teardown(err, false);
+                inner.teardown(&err, false);
                 break;
             }
             Err(_) => {
                 // R17 stalled peer: write blocked past write_deadline -> immediate local teardown!
-                inner.teardown(WireError::WriteDeadlineExceeded, false);
+                inner.teardown(&WireError::WriteDeadlineExceeded, false);
                 break;
             }
         }
@@ -1629,13 +1667,13 @@ async fn run_reader_task<R>(
             Ok(Some(pair)) => pair,
             Ok(None) => {
                 inner.teardown(
-                    WireError::ConnectionClosed("peer closed stream (EOF)".into()),
+                    &WireError::ConnectionClosed("peer closed stream (EOF)".into()),
                     false,
                 );
                 break;
             }
             Err(err) => {
-                inner.fault_and_teardown(0, err);
+                inner.fault_and_teardown(0, &err);
                 break;
             }
         };
@@ -1644,7 +1682,7 @@ async fn run_reader_task<R>(
         if env.connection_epoch != inner.connection_epoch.as_u64() {
             inner.fault_and_teardown(
                 env.request_id,
-                WireError::EpochMismatch {
+                &WireError::EpochMismatch {
                     expected: inner.connection_epoch.as_u64(),
                     got: env.connection_epoch,
                 },
@@ -1653,7 +1691,7 @@ async fn run_reader_task<R>(
         }
 
         let Some(body) = env.body else {
-            inner.fault_and_teardown(env.request_id, WireError::MissingBody);
+            inner.fault_and_teardown(env.request_id, &WireError::MissingBody);
             break;
         };
 
@@ -1686,7 +1724,7 @@ fn dispatch_frame(
         Body::Hello(_) => {
             inner.fault_and_teardown(
                 request_id,
-                WireError::ProtocolViolation("unexpected duplicate Hello after handshake".into()),
+                &WireError::ProtocolViolation("unexpected duplicate Hello after handshake".into()),
             );
             false
         }
@@ -1695,7 +1733,7 @@ fn dispatch_frame(
             if inner.role != EndpointRole::Plugin {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::UnauthorizedRequestId {
+                    &WireError::UnauthorizedRequestId {
                         request_id,
                         reason: "Host does not accept inbound Open invocations".into(),
                     },
@@ -1705,7 +1743,7 @@ fn dispatch_frame(
             if !inner.role.peer_owns_request_id(request_id) {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::UnauthorizedRequestId {
+                    &WireError::UnauthorizedRequestId {
                         request_id,
                         reason: "Open request_id does not belong to Host parity partition".into(),
                     },
@@ -1715,7 +1753,7 @@ fn dispatch_frame(
             if sequence != 0 {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::ProtocolViolation("Open frame must have sequence = 0".into()),
+                    &WireError::ProtocolViolation("Open frame must have sequence = 0".into()),
                 );
                 return false;
             }
@@ -1739,7 +1777,7 @@ fn dispatch_frame(
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
-                        WireError::ProtocolViolation(format!(
+                        &WireError::ProtocolViolation(format!(
                             "duplicate Open for request {request_id}"
                         )),
                     );
@@ -1749,7 +1787,7 @@ fn dispatch_frame(
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
-                        WireError::ConcurrencyLimitExceeded {
+                        &WireError::ConcurrencyLimitExceeded {
                             kind: "inbound_invocations",
                             max: inner.limits.max_concurrent_invocations,
                         },
@@ -1780,15 +1818,14 @@ fn dispatch_frame(
             };
 
             // Nonblocking dispatch — NEVER await!
-            match incoming_inv_tx.try_send(inv) {
-                Ok(()) => true,
-                Err(_) => {
-                    inner.fault_and_teardown(
-                        request_id,
-                        WireError::Overload("incoming invocation queue full or closed".into()),
-                    );
-                    false
-                }
+            if let Ok(()) = incoming_inv_tx.try_send(inv) {
+                true
+            } else {
+                inner.fault_and_teardown(
+                    request_id,
+                    &WireError::Overload("incoming invocation queue full or closed".into()),
+                );
+                false
             }
         }
 
@@ -1796,7 +1833,7 @@ fn dispatch_frame(
             if !inner.role.owns_request_id(request_id) {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::UnauthorizedRequestId {
+                    &WireError::UnauthorizedRequestId {
                         request_id,
                         reason: "Data frame references request_id not owned by this endpoint"
                             .into(),
@@ -1820,7 +1857,7 @@ fn dispatch_frame(
                             drop(st);
                             inner.fault_and_teardown(
                                 request_id,
-                                WireError::ProtocolViolation(format!(
+                                &WireError::ProtocolViolation(format!(
                                     "out-of-order Data sequence on abandoned request {request_id}: expected {expected}, got {sequence}"
                                 )),
                             );
@@ -1831,7 +1868,7 @@ fn dispatch_frame(
                             drop(st);
                             inner.fault_and_teardown(
                                 request_id,
-                                WireError::FlowControlViolation {
+                                &WireError::FlowControlViolation {
                                     request_id,
                                     charged: charge,
                                     window_remaining,
@@ -1849,7 +1886,7 @@ fn dispatch_frame(
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
-                        WireError::ProtocolViolation(format!(
+                        &WireError::ProtocolViolation(format!(
                             "Data received for unknown or already-terminated request {request_id}"
                         )),
                     );
@@ -1861,7 +1898,7 @@ fn dispatch_frame(
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
-                        WireError::ProtocolViolation(format!(
+                        &WireError::ProtocolViolation(format!(
                             "out-of-order Data sequence on request {request_id}: expected {expected}, got {sequence}"
                         )),
                     );
@@ -1876,7 +1913,7 @@ fn dispatch_frame(
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
-                        WireError::FlowControlViolation {
+                        &WireError::FlowControlViolation {
                             request_id,
                             charged: charge,
                             window_remaining,
@@ -1903,7 +1940,7 @@ fn dispatch_frame(
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         inner.fault_and_teardown(
                             request_id,
-                            WireError::Overload(format!(
+                            &WireError::Overload(format!(
                                 "per-stream receive queue overflow on request {request_id}"
                             )),
                         );
@@ -1935,7 +1972,7 @@ fn dispatch_frame(
             if !inner.role.owns_request_id(request_id) {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::UnauthorizedRequestId {
+                    &WireError::UnauthorizedRequestId {
                         request_id,
                         reason: "Finish references request_id not owned by this endpoint".into(),
                     },
@@ -1954,7 +1991,7 @@ fn dispatch_frame(
                             drop(st);
                             inner.fault_and_teardown(
                                 request_id,
-                                WireError::ProtocolViolation(format!(
+                                &WireError::ProtocolViolation(format!(
                                     "out-of-order Finish sequence on abandoned request {request_id}: expected {expected}, got {sequence}"
                                 )),
                             );
@@ -1968,7 +2005,7 @@ fn dispatch_frame(
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
-                        WireError::ProtocolViolation(format!(
+                        &WireError::ProtocolViolation(format!(
                             "Finish received for unknown or already-terminated request {request_id}"
                         )),
                     );
@@ -1979,7 +2016,7 @@ fn dispatch_frame(
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
-                        WireError::ProtocolViolation(format!(
+                        &WireError::ProtocolViolation(format!(
                             "out-of-order Finish sequence on request {request_id}: expected {expected}, got {sequence}"
                         )),
                     );
@@ -1992,6 +2029,10 @@ fn dispatch_frame(
             if let Some(mut stream) = stream_opt {
                 drop(stream.data_tx.take());
                 if let Some(tx) = stream.terminal_tx.take() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the send fails only when the invocation handle was dropped"
+                    )]
                     let _ = tx.send(Ok(finish));
                 }
                 resolve_cancel_result(
@@ -2024,7 +2065,7 @@ fn dispatch_frame(
                 let st = inner.lock_state();
                 st.outbound_streams
                     .get(&request_id)
-                    .map(|s| Arc::clone(&s.cancel_result_tx))
+                    .map(|stream| Arc::clone(&stream.cancel_result_tx))
             };
             if let Some(tx) = tx_opt {
                 let proof = WireNonExecutionProof::try_from(ack.non_execution_proof)
@@ -2044,7 +2085,7 @@ fn dispatch_frame(
             if inner.role != EndpointRole::Host {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::UnauthorizedRequestId {
+                    &WireError::UnauthorizedRequestId {
                         request_id,
                         reason: "Plugin does not accept inbound HostCall frames".into(),
                     },
@@ -2054,7 +2095,7 @@ fn dispatch_frame(
             if !inner.role.peer_owns_request_id(request_id) {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::UnauthorizedRequestId {
+                    &WireError::UnauthorizedRequestId {
                         request_id,
                         reason: "HostCall request_id must belong to Plugin parity partition".into(),
                     },
@@ -2064,7 +2105,7 @@ fn dispatch_frame(
             if hc.callback_depth == 0 || hc.callback_depth > inner.limits.max_callback_depth {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::CallbackDepthExceeded {
+                    &WireError::CallbackDepthExceeded {
                         depth: hc.callback_depth,
                         max_depth: inner.limits.max_callback_depth,
                     },
@@ -2081,37 +2122,18 @@ fn dispatch_frame(
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
-                        WireError::ProtocolViolation(format!(
+                        &WireError::ProtocolViolation(format!(
                             "duplicate HostCall request_id {request_id}"
                         )),
                     );
                     return false;
                 }
-                if !st.outbound_streams.contains_key(&parent_request_id) {
-                    if st
-                        .abandoned_outbound_streams
-                        .contains_key(&parent_request_id)
-                    {
-                        true
-                    } else {
-                        drop(st);
-                        inner.fault_and_teardown(
-                            request_id,
-                            WireError::UnauthorizedRequestId {
-                                request_id,
-                                reason: format!(
-                                    "HostCall parent_request_id {parent_request_id} is not an active invocation"
-                                ),
-                            },
-                        );
-                        return false;
-                    }
-                } else {
+                if st.outbound_streams.contains_key(&parent_request_id) {
                     if st.inbound_callbacks.len() >= inner.limits.max_concurrent_callbacks {
                         drop(st);
                         inner.fault_and_teardown(
                             request_id,
-                            WireError::ConcurrencyLimitExceeded {
+                            &WireError::ConcurrencyLimitExceeded {
                                 kind: "inbound_callbacks",
                                 max: inner.limits.max_concurrent_callbacks,
                             },
@@ -2121,6 +2143,23 @@ fn dispatch_frame(
                     st.inbound_callbacks
                         .insert(request_id, InboundCallbackState { parent_request_id });
                     false
+                } else if st
+                    .abandoned_outbound_streams
+                    .contains_key(&parent_request_id)
+                {
+                    true
+                } else {
+                    drop(st);
+                    inner.fault_and_teardown(
+                        request_id,
+                        &WireError::UnauthorizedRequestId {
+                            request_id,
+                            reason: format!(
+                                "HostCall parent_request_id {parent_request_id} is not an active invocation"
+                            ),
+                        },
+                    );
+                    return false;
                 }
             };
 
@@ -2152,15 +2191,14 @@ fn dispatch_frame(
             };
 
             // Nonblocking dispatch — NEVER await callback execution in reader!
-            match incoming_cb_tx.try_send(incoming) {
-                Ok(()) => true,
-                Err(_) => {
-                    inner.fault_and_teardown(
-                        request_id,
-                        WireError::Overload("incoming HostCall queue full or closed".into()),
-                    );
-                    false
-                }
+            if let Ok(()) = incoming_cb_tx.try_send(incoming) {
+                true
+            } else {
+                inner.fault_and_teardown(
+                    request_id,
+                    &WireError::Overload("incoming HostCall queue full or closed".into()),
+                );
+                false
             }
         }
 
@@ -2168,7 +2206,7 @@ fn dispatch_frame(
             if !inner.role.owns_request_id(request_id) {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::UnauthorizedRequestId {
+                    &WireError::UnauthorizedRequestId {
                         request_id,
                         reason: "HostReply references request_id not owned by this endpoint".into(),
                     },
@@ -2181,12 +2219,16 @@ fn dispatch_frame(
             };
             if let Some(mut cb) = cb_opt {
                 if let Some(tx) = cb.reply_tx.take() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the send fails only when the callback caller stopped waiting"
+                    )]
                     let _ = tx.send(Ok(reply));
                 }
             } else {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::ProtocolViolation(format!(
+                    &WireError::ProtocolViolation(format!(
                         "HostReply received for unknown callback request {request_id}"
                     )),
                 );
@@ -2202,7 +2244,7 @@ fn dispatch_frame(
                 message: fault.message,
             };
             if fault.fatal || request_id == 0 {
-                inner.teardown(err, false);
+                inner.teardown(&err, false);
                 return false;
             }
 
@@ -2220,6 +2262,10 @@ fn dispatch_frame(
             if let Some(mut stream) = stream_opt {
                 drop(stream.data_tx.take());
                 if let Some(tx) = stream.terminal_tx.take() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the send fails only when the invocation handle was dropped"
+                    )]
                     let _ = tx.send(Err(err));
                 }
                 resolve_cancel_result(
@@ -2233,7 +2279,7 @@ fn dispatch_frame(
             } else {
                 inner.fault_and_teardown(
                     request_id,
-                    WireError::ProtocolViolation(format!(
+                    &WireError::ProtocolViolation(format!(
                         "stream Fault received for unknown or already-terminated request {request_id}"
                     )),
                 );

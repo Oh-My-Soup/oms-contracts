@@ -15,6 +15,13 @@
 //! 6. Domain Contract Invariants (`oms-contracts`).
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
 
 use std::{
     collections::BTreeMap,
@@ -122,7 +129,9 @@ impl HostCapProxy for InMemoryHostCapProxy {
                 req.relative_path
             )));
         };
-        let start = (req.offset as usize).min(bytes.len());
+        let start = usize::try_from(req.offset)
+            .map_err(|error| SdkError::InvalidArgument(error.to_string()))?
+            .min(bytes.len());
         let max_len = if req.max_bytes == 0 {
             bytes.len()
         } else {
@@ -305,9 +314,12 @@ impl Tool for FloodProgressTool {
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
         let count = invocation.arguments_json["count"].as_u64().unwrap_or(500);
-        let chunk_size = invocation.arguments_json["chunk_size"]
-            .as_u64()
-            .unwrap_or(256) as usize;
+        let chunk_size = usize::try_from(
+            invocation.arguments_json["chunk_size"]
+                .as_u64()
+                .unwrap_or(256),
+        )
+        .map_err(|error| SdkError::InvalidArgument(error.to_string()))?;
         let payload = vec![b'X'; chunk_size];
 
         for i in 0..count {
@@ -699,8 +711,8 @@ async fn test_1_framing_roundtrip_oversized_prealloc_and_fail_closed_enums() {
             .await
             .unwrap();
 
-        let mut c = Cursor::new(framed);
-        let err = read_frame(&mut c, max_frame)
+        let mut cursor = Cursor::new(framed);
+        let err = read_frame(&mut cursor, max_frame)
             .await
             .expect_err(&format!("case `{label}` MUST fail closed"));
         assert!(
@@ -926,8 +938,8 @@ where
         let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
         out.extend([r0, r1, r2, r3]);
     }
-    for f in iter {
-        out.push(f.await);
+    for fut in iter {
+        out.push(fut.await);
     }
     out
 }
@@ -993,8 +1005,8 @@ async fn test_3a_scenario_8_malicious_credit_violation_triggers_deterministic_fa
         // Observe the typed Fault frame emitted by the Host!
         let mut observed_fault = None;
         while let Ok(Some((env, _))) = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await {
-            if let Some(Body::Fault(f)) = env.body {
-                observed_fault = Some(f);
+            if let Some(Body::Fault(fault)) = env.body {
+                observed_fault = Some(fault);
                 break;
             }
         }
@@ -1488,7 +1500,7 @@ async fn test_5a_stale_connection_epoch_rejected_mid_session_and_handshake() {
             let _ = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;
         });
 
-        let err = match RpcEndpoint::connect_host(
+        let Err(err) = RpcEndpoint::connect_host(
             host_r,
             host_w,
             ConnectionEpoch::new(42),
@@ -1497,9 +1509,8 @@ async fn test_5a_stale_connection_epoch_rejected_mid_session_and_handshake() {
             deadlines.clone(),
         )
         .await
-        {
-            Ok(_) => panic!("stale handshake epoch must be rejected"),
-            Err(e) => e,
+        else {
+            panic!("stale handshake epoch must be rejected")
         };
         assert_eq!(
             err,
@@ -1548,8 +1559,8 @@ async fn test_5a_stale_connection_epoch_rejected_mid_session_and_handshake() {
             while let Ok(Some((env, _))) =
                 read_frame(&mut peer_r, peer_limits.max_frame_bytes).await
             {
-                if let Some(Body::Fault(f)) = env.body {
-                    fault_code = Some(f.code);
+                if let Some(Body::Fault(fault)) = env.body {
+                    fault_code = Some(fault.code);
                     break;
                 }
             }
@@ -1994,22 +2005,22 @@ root_handle = "workspace-root"
         DeliveryState::NotDelivered,
         DeliveryState::DeliveryUnknown,
     ] {
-        let mut r = base_receipt.clone();
-        r.delivery_state = bad_state;
-        r.delivered_at_unix_ms = Some(1_700_000_000_000);
-        assert!(r.validate_delivery_invariants().is_err());
+        let mut receipt = base_receipt.clone();
+        receipt.delivery_state = bad_state;
+        receipt.delivered_at_unix_ms = Some(1_700_000_000_000);
+        assert!(receipt.validate_delivery_invariants().is_err());
     }
     // Acknowledged / CanonicallyAdopted REQUIRE delivered_at_unix_ms!
     for good_state in [
         DeliveryState::Acknowledged,
         DeliveryState::CanonicallyAdopted,
     ] {
-        let mut r = base_receipt.clone();
-        r.delivery_state = good_state;
-        r.delivered_at_unix_ms = None;
-        assert!(r.validate_delivery_invariants().is_err());
-        r.delivered_at_unix_ms = Some(1_700_000_000_000);
-        assert!(r.validate_delivery_invariants().is_ok());
+        let mut receipt = base_receipt.clone();
+        receipt.delivery_state = good_state;
+        receipt.delivered_at_unix_ms = None;
+        assert!(receipt.validate_delivery_invariants().is_err());
+        receipt.delivered_at_unix_ms = Some(1_700_000_000_000);
+        assert!(receipt.validate_delivery_invariants().is_ok());
     }
 
     // Verify AuthorizationBinding serde roundtrip cleanly.
@@ -2199,9 +2210,12 @@ impl Tool for ConfigurableHostCallTool {
 
         match op {
             "fs_read" => {
-                let max_bytes = invocation.arguments_json["max_bytes"]
-                    .as_u64()
-                    .unwrap_or(64) as u32;
+                let max_bytes = u32::try_from(
+                    invocation.arguments_json["max_bytes"]
+                        .as_u64()
+                        .unwrap_or(64),
+                )
+                .map_err(|error| SdkError::InvalidArgument(error.to_string()))?;
                 let res = ctx
                     .host_caps
                     .fs_read(HostFsReadRequest {
@@ -2220,11 +2234,11 @@ impl Tool for ConfigurableHostCallTool {
                     )),
                     Err(err) => {
                         let raw_msg = match &err {
-                            SdkError::CapabilityDenied(m)
-                            | SdkError::StaleEpoch(m)
-                            | SdkError::NotFound(m)
-                            | SdkError::InvalidArgument(m)
-                            | SdkError::Internal(m) => m.clone(),
+                            SdkError::CapabilityDenied(message)
+                            | SdkError::StaleEpoch(message)
+                            | SdkError::NotFound(message)
+                            | SdkError::InvalidArgument(message)
+                            | SdkError::Internal(message) => message.clone(),
                             other => other.to_string(),
                         };
                         *self.last_host_reply_error.lock().unwrap() = Some(raw_msg);
@@ -2248,11 +2262,11 @@ impl Tool for ConfigurableHostCallTool {
                     Ok(resp) => Ok(ToolOutput::text(format!("entries={}", resp.entries.len()))),
                     Err(err) => {
                         let raw_msg = match &err {
-                            SdkError::CapabilityDenied(m)
-                            | SdkError::StaleEpoch(m)
-                            | SdkError::NotFound(m)
-                            | SdkError::InvalidArgument(m)
-                            | SdkError::Internal(m) => m.clone(),
+                            SdkError::CapabilityDenied(message)
+                            | SdkError::StaleEpoch(message)
+                            | SdkError::NotFound(message)
+                            | SdkError::InvalidArgument(message)
+                            | SdkError::Internal(message) => message.clone(),
                             other => other.to_string(),
                         };
                         *self.last_host_reply_error.lock().unwrap() = Some(raw_msg);
@@ -2264,6 +2278,15 @@ impl Tool for ConfigurableHostCallTool {
         }
     }
 }
+
+/// Label, host binding, granted capabilities, tool arguments, and expected error text.
+type DeniedCase<'a> = (
+    &'a str,
+    Option<AuthorizationBinding>,
+    Vec<CapabilitySpec>,
+    serde_json::Value,
+    &'a str,
+);
 
 fn test_binding(call_id: u64, lease: u64, policy: u64, cap: u64) -> AuthorizationBinding {
     AuthorizationBinding {
@@ -2386,7 +2409,9 @@ async fn test_7a_c1_forged_wire_epochs_cannot_bypass_stale_host_binding_and_no_e
             .expect("plugin must have observed scrubbed HostReply::Error");
         assert_eq!(plugin_seen, "stale authorization epoch");
         assert!(
-            !plugin_seen.chars().any(|c| c.is_ascii_digit()),
+            !plugin_seen
+                .chars()
+                .any(|character| character.is_ascii_digit()),
             "HostReply::Error must contain ZERO digits (no live-epoch oracle), got {plugin_seen:?}"
         );
     }
@@ -2524,13 +2549,7 @@ async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_befor
     }];
 
     // Every case below MUST fail closed BEFORE ever touching `HostCapProxy` (0 calls!).
-    let denied_cases: Vec<(
-        &str,
-        Option<AuthorizationBinding>,
-        Vec<CapabilitySpec>,
-        serde_json::Value,
-        &str,
-    )> = vec![
+    let denied_cases: Vec<DeniedCase<'_>> = vec![
         (
             "binding: None must fail closed",
             None,
@@ -2919,7 +2938,7 @@ async fn test_7c_c1_orphan_or_unregistered_parent_host_call_fails_closed_before_
     .expect("connect");
 
     let tools = client.list_tools().await.expect("list_tools finishes");
-    assert!(tools.is_empty());
+    assert_eq!(tools, [] as [ToolDescriptor; 0]);
 
     let reply_env = tokio::time::timeout(Duration::from_secs(2), peer_task)
         .await
@@ -3021,7 +3040,7 @@ async fn test_8a_m5_cancelled_send_data_does_not_leak_pending_count_or_stall_fin
             }) => {
                 panic!("frame 2 should have blocked on full data_tx, instead got {res:?}");
             }
-            _ = tokio::time::sleep(Duration::from_millis(35)) => true,
+            () = tokio::time::sleep(Duration::from_millis(35)) => true,
         };
         assert!(was_cancelled);
 
@@ -3701,6 +3720,42 @@ async fn test_9b_h18_cancel_signal_never_and_dropped_sender_stay_pending() {
         .expect("already-cancelled signal must resolve immediately");
 }
 
+struct ErrorModeTool;
+
+#[async_trait]
+impl Tool for ErrorModeTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: "error_mode_tool".into(),
+            description: "Returns requested SdkError classification or blocks for cancel".into(),
+            input_schema_json: serde_json::json!({"type": "object"}),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: Vec::new(),
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        mut ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        match invocation.arguments_json["mode"].as_str().unwrap_or("") {
+            "cancelled" => Err(SdkError::Cancelled("cooperative tool abort".into())),
+            "timed_out" => Err(SdkError::TimedOut("wasm wall-clock limit".into())),
+            "wait_cancel" => {
+                ctx.progress.emit("running", None, None).await?;
+                ctx.cancel.cancelled().await;
+                Err(SdkError::Cancelled("host cancelled mid-flight".into()))
+            }
+            _ => Ok(ToolOutput::text("ok")),
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_9c_m19_m20_sdk_error_cancelled_and_timed_out_rpc_roundtrip() {
     // 1. Direct mapping invariants for `SdkError::Cancelled` (M20) & `SdkError::TimedOut` (M19).
@@ -3752,43 +3807,6 @@ async fn test_9c_m19_m20_sdk_error_cancelled_and_timed_out_rpc_roundtrip() {
     //    - Tool returning `SdkError::Cancelled` decodes as `SdkError::Cancelled` on host.
     //    - Tool returning `SdkError::TimedOut` decodes as `SdkError::TimedOut` on host.
     //    - Host-initiated mid-flight cancellation decodes terminal as `SdkError::Cancelled`.
-    struct ErrorModeTool;
-
-    #[async_trait]
-    impl Tool for ErrorModeTool {
-        fn descriptor(&self) -> ToolDescriptor {
-            ToolDescriptor {
-                tool_id: "error_mode_tool".into(),
-                description: "Returns requested SdkError classification or blocks for cancel"
-                    .into(),
-                input_schema_json: serde_json::json!({"type": "object"}),
-                scheduling_class: SchedulingClass::Read,
-                conflict_footprint: None,
-                approval_severity: ApprovalSeverity::Low,
-                speculation_class: SpeculationClass::None,
-                mount_mode: MountMode::TopLevel,
-                required_capabilities: Vec::new(),
-            }
-        }
-
-        async fn execute(
-            &self,
-            invocation: ToolInvocation,
-            mut ctx: ToolExecutionContext,
-        ) -> Result<ToolOutput, SdkError> {
-            match invocation.arguments_json["mode"].as_str().unwrap_or("") {
-                "cancelled" => Err(SdkError::Cancelled("cooperative tool abort".into())),
-                "timed_out" => Err(SdkError::TimedOut("wasm wall-clock limit".into())),
-                "wait_cancel" => {
-                    ctx.progress.emit("running", None, None).await?;
-                    ctx.cancel.cancelled().await;
-                    Err(SdkError::Cancelled("host cancelled mid-flight".into()))
-                }
-                _ => Ok(ToolOutput::text("ok")),
-            }
-        }
-    }
-
     let limits = WireLimits::default();
     let deadlines = WireDeadlines::default();
     let epoch = ConnectionEpoch::new(903);

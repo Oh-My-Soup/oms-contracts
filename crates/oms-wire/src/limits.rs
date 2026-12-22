@@ -100,7 +100,7 @@ impl EndpointRole {
         }
         match self {
             Self::Host => request_id % 2 == 1,
-            Self::Plugin => request_id % 2 == 0,
+            Self::Plugin => request_id.is_multiple_of(2),
         }
     }
 

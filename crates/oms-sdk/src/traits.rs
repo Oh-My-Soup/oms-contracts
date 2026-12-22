@@ -136,7 +136,7 @@ impl CancelSignal {
                 if *rx.borrow() {
                     return;
                 }
-                std::future::pending::<()>().await
+                std::future::pending::<()>().await;
             }
         }
     }
@@ -402,6 +402,10 @@ pub trait HttpCredentialBroker: Send + Sync {
         let resp = self.execute_http(req).await?;
         let (tx, rx) = mpsc::channel(1);
         if !resp.body.is_empty() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the receiver is still held by this function, so the send cannot fail"
+            )]
             let _ = tx.send(Ok(resp.body)).await;
         }
         Ok(HttpBrokerStreamResponse {

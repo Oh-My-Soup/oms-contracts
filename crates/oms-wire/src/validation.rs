@@ -20,7 +20,7 @@ use crate::{
 /// both unknown wire values AND explicit `UNSPECIFIED = 0`.
 fn require_known_enum<T>(field: &'static str, raw: i32, unspecified: T) -> Result<T, WireError>
 where
-    T: TryFrom<i32> + PartialEq,
+    T: TryFrom<i32> + PartialEq + Copy,
 {
     match T::try_from(raw) {
         Ok(val) if val != unspecified => Ok(val),
@@ -74,7 +74,7 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
                     validate_wire_tool_descriptor(desc)?;
                 }
             }
-            Some(finish::Payload::ToolResult(_)) | Some(finish::Payload::RawPayload(_)) => {}
+            Some(finish::Payload::ToolResult(_) | finish::Payload::RawPayload(_)) => {}
             None => {
                 return Err(WireError::ProtocolViolation(
                     "Finish missing payload".into(),
@@ -93,8 +93,8 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
             let op =
                 require_known_enum("host_call.op_kind", hc.op_kind, WireHostOpKind::Unspecified)?;
             match (op, hc.payload.as_ref()) {
-                (WireHostOpKind::FsRead, Some(host_call::Payload::FsRead(_))) => {}
-                (WireHostOpKind::FsList, Some(host_call::Payload::FsList(_))) => {}
+                (WireHostOpKind::FsRead, Some(host_call::Payload::FsRead(_)))
+                | (WireHostOpKind::FsList, Some(host_call::Payload::FsList(_))) => {}
                 _ => {
                     return Err(WireError::ProtocolViolation(
                         "HostCall op_kind does not match payload variant".into(),
@@ -110,7 +110,7 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
                     WireFaultCode::Unspecified,
                 )?;
             }
-            Some(host_reply::Result::FsRead(_)) | Some(host_reply::Result::FsList(_)) => {}
+            Some(host_reply::Result::FsRead(_) | host_reply::Result::FsList(_)) => {}
             None => {
                 return Err(WireError::ProtocolViolation(
                     "HostReply missing result".into(),
@@ -169,7 +169,10 @@ pub fn trust_class_from_wire(raw: i32) -> Result<TrustClass, WireError> {
         WireTrustClass::ConfinedNative => Ok(TrustClass::ConfinedNative),
         WireTrustClass::ConfinedComponent => Ok(TrustClass::ConfinedComponent),
         WireTrustClass::PrivilegedService => Ok(TrustClass::PrivilegedService),
-        WireTrustClass::Unspecified => unreachable!(),
+        WireTrustClass::Unspecified => Err(WireError::UnknownSecurityEnum {
+            field: "trust_class",
+            value: raw,
+        }),
     }
 }
 
@@ -186,7 +189,10 @@ pub fn scheduling_class_from_wire(raw: i32) -> Result<SchedulingClass, WireError
         WireSchedulingClass::Read => Ok(SchedulingClass::Read),
         WireSchedulingClass::Write => Ok(SchedulingClass::Write),
         WireSchedulingClass::Exec => Ok(SchedulingClass::Exec),
-        WireSchedulingClass::Unspecified => unreachable!(),
+        WireSchedulingClass::Unspecified => Err(WireError::UnknownSecurityEnum {
+            field: "scheduling_class",
+            value: raw,
+        }),
     }
 }
 
@@ -205,7 +211,10 @@ pub fn approval_severity_from_wire(raw: i32) -> Result<ApprovalSeverity, WireErr
         WireApprovalSeverity::Medium => Ok(ApprovalSeverity::Medium),
         WireApprovalSeverity::High => Ok(ApprovalSeverity::High),
         WireApprovalSeverity::Critical => Ok(ApprovalSeverity::Critical),
-        WireApprovalSeverity::Unspecified => unreachable!(),
+        WireApprovalSeverity::Unspecified => Err(WireError::UnknownSecurityEnum {
+            field: "approval_severity",
+            value: raw,
+        }),
     }
 }
 
@@ -226,7 +235,10 @@ pub fn speculation_class_from_wire(raw: i32) -> Result<SpeculationClass, WireErr
         WireSpeculationClass::SnapshotRead => Ok(SpeculationClass::SnapshotRead),
         WireSpeculationClass::Isolated => Ok(SpeculationClass::Isolated),
         WireSpeculationClass::Effectful => Ok(SpeculationClass::Effectful),
-        WireSpeculationClass::Unspecified => unreachable!(),
+        WireSpeculationClass::Unspecified => Err(WireError::UnknownSecurityEnum {
+            field: "speculation_class",
+            value: raw,
+        }),
     }
 }
 
@@ -241,19 +253,21 @@ pub fn mount_mode_from_wire(raw: i32) -> Result<MountMode, WireError> {
     match require_known_enum("mount_mode", raw, WireMountMode::Unspecified)? {
         WireMountMode::TopLevel => Ok(MountMode::TopLevel),
         WireMountMode::LazyXdev => Ok(MountMode::LazyXdev),
-        WireMountMode::Unspecified => unreachable!(),
+        WireMountMode::Unspecified => Err(WireError::UnknownSecurityEnum {
+            field: "mount_mode",
+            value: raw,
+        }),
     }
 }
 
 pub fn tool_descriptor_to_wire(desc: &ToolDescriptor) -> Result<WireToolDescriptor, WireError> {
     let input_schema_json = serde_json::to_string(&desc.input_schema_json)
-        .map_err(|e| WireError::PayloadConversion(e.to_string()))?;
+        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
     let required_capabilities_json = serde_json::to_string(&desc.required_capabilities)
-        .map_err(|e| WireError::PayloadConversion(e.to_string()))?;
+        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
     let conflict_footprint_json = match &desc.conflict_footprint {
-        Some(fp) => {
-            serde_json::to_string(fp).map_err(|e| WireError::PayloadConversion(e.to_string()))?
-        }
+        Some(fp) => serde_json::to_string(fp)
+            .map_err(|error| WireError::PayloadConversion(error.to_string()))?,
         None => String::new(),
     };
 
@@ -275,20 +289,20 @@ pub fn tool_descriptor_from_wire(wire: &WireToolDescriptor) -> Result<ToolDescri
         serde_json::Value::Null
     } else {
         serde_json::from_str(&wire.input_schema_json)
-            .map_err(|e| WireError::PayloadConversion(e.to_string()))?
+            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
     };
     let required_capabilities: Vec<CapabilitySpec> = if wire.required_capabilities_json.is_empty() {
         Vec::new()
     } else {
         serde_json::from_str(&wire.required_capabilities_json)
-            .map_err(|e| WireError::PayloadConversion(e.to_string()))?
+            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
     };
     let conflict_footprint: Option<ConflictFootprint> = if wire.conflict_footprint_json.is_empty() {
         None
     } else {
         Some(
             serde_json::from_str(&wire.conflict_footprint_json)
-                .map_err(|e| WireError::PayloadConversion(e.to_string()))?,
+                .map_err(|error| WireError::PayloadConversion(error.to_string()))?,
         )
     };
 
@@ -307,15 +321,16 @@ pub fn tool_descriptor_from_wire(wire: &WireToolDescriptor) -> Result<ToolDescri
 
 pub fn tool_invocation_to_wire(inv: &ToolInvocation) -> Result<proto::ToolInvoke, WireError> {
     let arguments_json = serde_json::to_string(&inv.arguments_json)
-        .map_err(|e| WireError::PayloadConversion(e.to_string()))?;
+        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
     let granted_capabilities_json = serde_json::to_string(&inv.granted_capabilities)
-        .map_err(|e| WireError::PayloadConversion(e.to_string()))?;
+        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
     let (lease_epoch, policy_epoch, capability_epoch, binding_json) = match &inv.binding {
-        Some(b) => (
-            b.lease_epoch.as_u64(),
-            b.policy_epoch.as_u64(),
-            b.capability_epoch.as_u64(),
-            serde_json::to_string(b).map_err(|e| WireError::PayloadConversion(e.to_string()))?,
+        Some(binding) => (
+            binding.lease_epoch.as_u64(),
+            binding.policy_epoch.as_u64(),
+            binding.capability_epoch.as_u64(),
+            serde_json::to_string(binding)
+                .map_err(|error| WireError::PayloadConversion(error.to_string()))?,
         ),
         None => (0, 0, 0, String::new()),
     };
@@ -340,20 +355,20 @@ pub fn tool_invocation_from_wire(wire: &proto::ToolInvoke) -> Result<ToolInvocat
         serde_json::Value::Null
     } else {
         serde_json::from_str(&wire.arguments_json)
-            .map_err(|e| WireError::PayloadConversion(e.to_string()))?
+            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
     };
     let granted_capabilities: Vec<CapabilitySpec> = if wire.granted_capabilities_json.is_empty() {
         Vec::new()
     } else {
         serde_json::from_str(&wire.granted_capabilities_json)
-            .map_err(|e| WireError::PayloadConversion(e.to_string()))?
+            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
     };
     let binding: Option<AuthorizationBinding> = if wire.binding_json.is_empty() {
         None
     } else {
         Some(
             serde_json::from_str(&wire.binding_json)
-                .map_err(|e| WireError::PayloadConversion(e.to_string()))?,
+                .map_err(|error| WireError::PayloadConversion(error.to_string()))?,
         )
     };
 
@@ -374,11 +389,11 @@ pub fn tool_output_to_wire(
     output: &ToolOutput,
 ) -> Result<proto::ToolResult, WireError> {
     let content_blocks_json = serde_json::to_string(&output.content_blocks)
-        .map_err(|e| WireError::PayloadConversion(e.to_string()))?;
+        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
     let details_json = serde_json::to_string(&output.details_json)
-        .map_err(|e| WireError::PayloadConversion(e.to_string()))?;
+        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
     let artifacts_json = serde_json::to_string(&output.artifacts)
-        .map_err(|e| WireError::PayloadConversion(e.to_string()))?;
+        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
 
     Ok(proto::ToolResult {
         logical_call_id: logical_call_id.as_u64(),
@@ -394,19 +409,19 @@ pub fn tool_output_from_wire(wire: &proto::ToolResult) -> Result<ToolOutput, Wir
         Vec::new()
     } else {
         serde_json::from_str(&wire.content_blocks_json)
-            .map_err(|e| WireError::PayloadConversion(e.to_string()))?
+            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
     };
     let details_json: serde_json::Value = if wire.details_json.is_empty() {
         serde_json::Value::Null
     } else {
         serde_json::from_str(&wire.details_json)
-            .map_err(|e| WireError::PayloadConversion(e.to_string()))?
+            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
     };
     let artifacts: Vec<ToolArtifact> = if wire.artifacts_json.is_empty() {
         Vec::new()
     } else {
         serde_json::from_str(&wire.artifacts_json)
-            .map_err(|e| WireError::PayloadConversion(e.to_string()))?
+            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
     };
 
     Ok(ToolOutput {

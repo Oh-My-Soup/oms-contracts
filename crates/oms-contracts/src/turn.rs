@@ -4,7 +4,7 @@
 //! Strictly separates:
 //! - `LogicalCallId` (OMS internal checked ID, journal primary key)
 //! - `ProviderCallId` (native provider correlation ID)
-//! - `ProviderItemId` (native provider item ID, e.g., OpenAI Responses)
+//! - `ProviderItemId` (native provider item ID, e.g., `OpenAI` Responses)
 //! - `ExecutionOwner` (`Host` vs `Provider`)
 //! - Durable `ReplayAttachment` vs ephemeral `Continuation` vs `ProjectionConstraints`.
 

@@ -37,15 +37,15 @@ where
     let first = match reader.read(&mut len_buf[..1]).await {
         Ok(0) => return Ok(None), // Clean EOF at frame boundary.
         Ok(n) => n,
-        Err(e) => return Err(WireError::Io(e.to_string())),
+        Err(error) => return Err(WireError::Io(error.to_string())),
     };
     debug_assert_eq!(first, 1);
 
-    if let Err(e) = reader.read_exact(&mut len_buf[1..]).await {
-        return if e.kind() == std::io::ErrorKind::UnexpectedEof {
+    if let Err(error) = reader.read_exact(&mut len_buf[1..]).await {
+        return if error.kind() == std::io::ErrorKind::UnexpectedEof {
             Err(WireError::UnexpectedEof)
         } else {
-            Err(WireError::Io(e.to_string()))
+            Err(WireError::Io(error.to_string()))
         };
     }
 
@@ -63,16 +63,16 @@ where
     }
 
     let mut payload = vec![0u8; frame_len as usize];
-    if let Err(e) = reader.read_exact(&mut payload).await {
-        return if e.kind() == std::io::ErrorKind::UnexpectedEof {
+    if let Err(error) = reader.read_exact(&mut payload).await {
+        return if error.kind() == std::io::ErrorKind::UnexpectedEof {
             Err(WireError::UnexpectedEof)
         } else {
-            Err(WireError::Io(e.to_string()))
+            Err(WireError::Io(error.to_string()))
         };
     }
 
-    let envelope =
-        Envelope::decode(payload.as_slice()).map_err(|e| WireError::Decode(e.to_string()))?;
+    let envelope = Envelope::decode(payload.as_slice())
+        .map_err(|error| WireError::Decode(error.to_string()))?;
 
     // Fail closed on unknown or UNSPECIFIED security-sensitive enums.
     validate_envelope(&envelope)?;
@@ -98,27 +98,31 @@ where
     if encoded_len == 0 {
         return Err(WireError::EmptyFrame);
     }
-    if encoded_len > max_frame_bytes as usize {
+    let frame_len = u32::try_from(encoded_len).map_err(|_| WireError::FrameTooLarge {
+        frame_bytes: u32::MAX,
+        max_frame_bytes,
+    })?;
+    if frame_len > max_frame_bytes {
         return Err(WireError::FrameTooLarge {
-            frame_bytes: u32::try_from(encoded_len).unwrap_or(u32::MAX),
+            frame_bytes: frame_len,
             max_frame_bytes,
         });
     }
 
     let mut buf = Vec::with_capacity(4 + encoded_len);
-    buf.extend_from_slice(&(encoded_len as u32).to_be_bytes());
+    buf.extend_from_slice(&frame_len.to_be_bytes());
     envelope
         .encode(&mut buf)
-        .map_err(|e| WireError::Decode(e.to_string()))?;
+        .map_err(|error| WireError::Decode(error.to_string()))?;
 
     writer
         .write_all(&buf)
         .await
-        .map_err(|e| WireError::Io(e.to_string()))?;
+        .map_err(|error| WireError::Io(error.to_string()))?;
     writer
         .flush()
         .await
-        .map_err(|e| WireError::Io(e.to_string()))?;
+        .map_err(|error| WireError::Io(error.to_string()))?;
 
     Ok(encoded_len)
 }
@@ -135,14 +139,14 @@ where
     writer
         .write_all(&len.to_be_bytes())
         .await
-        .map_err(|e| WireError::Io(e.to_string()))?;
+        .map_err(|error| WireError::Io(error.to_string()))?;
     writer
         .write_all(payload)
         .await
-        .map_err(|e| WireError::Io(e.to_string()))?;
+        .map_err(|error| WireError::Io(error.to_string()))?;
     writer
         .flush()
         .await
-        .map_err(|e| WireError::Io(e.to_string()))?;
+        .map_err(|error| WireError::Io(error.to_string()))?;
     Ok(())
 }
