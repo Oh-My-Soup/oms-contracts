@@ -115,7 +115,7 @@ pub struct InvocationCancelHandle {
 impl InvocationCancelHandle {
     /// Request cancellation over the priority control channel and wait for the answer.
     ///
-    /// Idempotent across cloned handles (`M21`): the first caller emits a single `Cancel` frame
+    /// Idempotent across cloned handles: the first caller emits a single `Cancel` frame
     /// and all concurrent or subsequent waiters share the same cancellation result channel so
     /// every waiter observes the actual `CancelAck` (or terminal outcome/error).
     ///

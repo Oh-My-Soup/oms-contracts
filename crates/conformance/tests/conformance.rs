@@ -2045,7 +2045,7 @@ root_handle = "workspace-root"
 }
 
 // ============================================================================
-// TEST 7 (T1-C1): RPC HostCall Epoch-Fencing Override, No Live-Epoch Oracle,
+// TEST 7: RPC HostCall Epoch-Fencing Override, No Live-Epoch Oracle,
 // & Fail-Closed Host Capability Containment Enforcement
 // ============================================================================
 
@@ -2307,7 +2307,7 @@ fn test_binding(call_id: u64, lease: u64, policy: u64, cap: u64) -> Authorizatio
 }
 
 #[tokio::test]
-async fn test_7a_c1_forged_wire_epochs_cannot_bypass_stale_host_binding_and_no_epoch_oracle() {
+async fn test_7a_forged_wire_epochs_cannot_bypass_stale_host_binding_and_no_epoch_oracle() {
     let limits = WireLimits::default();
     let deadlines = WireDeadlines::default();
     let epoch = ConnectionEpoch::new(701);
@@ -2508,7 +2508,7 @@ async fn test_7a_c1_forged_wire_epochs_cannot_bypass_stale_host_binding_and_no_e
 }
 
 #[tokio::test]
-async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_before_host_cap_proxy() {
+async fn test_7b_missing_binding_and_capability_containment_fail_closed_before_host_cap_proxy() {
     let limits = WireLimits::default();
     let deadlines = WireDeadlines::default();
     let epoch = ConnectionEpoch::new(703);
@@ -2870,7 +2870,7 @@ async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_befor
 }
 
 #[tokio::test]
-async fn test_7c_c1_orphan_or_unregistered_parent_host_call_fails_closed_before_host_cap_proxy() {
+async fn test_7c_orphan_or_unregistered_parent_host_call_fails_closed_before_host_cap_proxy() {
     let limits = WireLimits::default();
     let deadlines = WireDeadlines::default();
     let epoch = ConnectionEpoch::new(704);
@@ -2976,11 +2976,11 @@ async fn test_7c_c1_orphan_or_unregistered_parent_host_call_fails_closed_before_
 }
 
 // ============================================================================
-// TEST 8 (T1-M5): Cancellation-Safe `send_data` & Clean `InvocationHandle::drop`
+// TEST 8: Cancellation-Safe `send_data` & Clean `InvocationHandle::drop`
 // ============================================================================
 
 #[tokio::test]
-async fn test_8a_m5_cancelled_send_data_does_not_leak_pending_count_or_stall_finish() {
+async fn test_8a_cancelled_send_data_does_not_leak_pending_count_or_stall_finish() {
     let limits = WireLimits {
         max_frame_bytes: 8 * 1024,
         initial_stream_window_bytes: 64 * 1024,
@@ -3180,7 +3180,7 @@ async fn test_8a_m5_cancelled_send_data_does_not_leak_pending_count_or_stall_fin
 }
 
 #[tokio::test]
-async fn test_8b_m5_dropping_unfinished_invocation_handle_keeps_sibling_stream_healthy() {
+async fn test_8b_dropping_unfinished_invocation_handle_keeps_sibling_stream_healthy() {
     // Part A: Raw RpcEndpoint — Stream 1 is dropped unfinished while peer completely ignores Cancel
     // for Stream 1; Stream 1's 150ms invocation_deadline watchdog MUST NOT fire or tear down
     // healthy sibling Stream 2 (which completes after 300ms)!
@@ -3629,11 +3629,11 @@ async fn test_8b_m5_dropping_unfinished_invocation_handle_keeps_sibling_stream_h
 }
 
 // ============================================================================
-// TEST 9 (Astra 6.3 Remediations: H7, M7, H18, M19, M20, M21)
+// TEST 9: Reasoning and Failure Events, Cancel Signals, Cancel and Timeout Errors
 // ============================================================================
 
 #[test]
-fn test_9a_h7_m7_engine_event_reasoning_delta_and_turn_failed_roundtrip() {
+fn test_9a_engine_event_reasoning_delta_and_turn_failed_roundtrip() {
     let reasoning = EngineEvent::AssistantReasoningDelta {
         session_id: SessionId::new(7),
         run_id: RunId::new(2),
@@ -3671,7 +3671,7 @@ fn test_9a_h7_m7_engine_event_reasoning_delta_and_turn_failed_roundtrip() {
 }
 
 #[tokio::test]
-async fn test_9b_h18_cancel_signal_never_and_dropped_sender_stay_pending() {
+async fn test_9b_cancel_signal_never_and_dropped_sender_stay_pending() {
     // 1. `CancelSignal::never()` MUST report `false` and NEVER complete `cancelled().await`.
     let mut never = CancelSignal::never();
     let mut never_clone = never.clone();
@@ -3770,8 +3770,8 @@ impl Tool for ErrorModeTool {
 }
 
 #[tokio::test]
-async fn test_9c_m19_m20_sdk_error_cancelled_and_timed_out_rpc_roundtrip() {
-    // 1. Direct mapping invariants for `SdkError::Cancelled` (M20) & `SdkError::TimedOut` (M19).
+async fn test_9c_sdk_error_cancelled_and_timed_out_rpc_roundtrip() {
+    // 1. Direct mapping invariants for `SdkError::Cancelled` & `SdkError::TimedOut`.
     let cancel_err = SdkError::Cancelled("user requested stop".into());
     assert_eq!(cancel_err.to_wire_fault_code(), WireFaultCode::Cancelled);
     assert_eq!(
@@ -3936,7 +3936,7 @@ async fn test_9c_m19_m20_sdk_error_cancelled_and_timed_out_rpc_roundtrip() {
 }
 
 #[tokio::test]
-async fn test_9d_m21_concurrent_cancel_handles_all_receive_actual_cancel_ack() {
+async fn test_9d_concurrent_cancel_handles_all_receive_actual_cancel_ack() {
     // Part A: Multiple concurrent callers on cloned `InvocationCancelHandle`s MUST NOT
     // overwrite each other's oneshot or spuriously return `StreamAlreadyTerminated`;
     // only ONE `Cancel` frame is sent, and EVERY waiter receives the real `CancelAck`!

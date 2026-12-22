@@ -27,7 +27,7 @@ pub enum SdkError {
     #[error("cancelled: {0}")]
     Cancelled(String),
 
-    /// Operation exceeded its execution timeout or deadline (`M19`).
+    /// Operation exceeded its execution timeout or deadline.
     #[error("timed out: {0}")]
     TimedOut(String),
 
