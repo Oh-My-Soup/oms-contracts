@@ -71,6 +71,48 @@ pub struct HostFsListResponse {
     pub truncated: bool,
 }
 
+/// Brokered atomic filesystem write request routed through [`HostCapProxy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFsWriteRequest {
+    pub root_handle: ResourceHandleId,
+    pub relative_path: RelativeResourcePath,
+    pub content: Vec<u8>,
+    pub create_parents: bool,
+    pub overwrite: bool,
+    pub lease_epoch: LeaseEpoch,
+    pub policy_epoch: PolicyEpoch,
+    pub capability_epoch: CapabilityEpoch,
+}
+
+/// Brokered filesystem write response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFsWriteResponse {
+    pub bytes_written: u64,
+}
+
+/// Brokered filesystem regular-file removal request routed through [`HostCapProxy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFsRemoveRequest {
+    pub root_handle: ResourceHandleId,
+    pub relative_path: RelativeResourcePath,
+    pub lease_epoch: LeaseEpoch,
+    pub policy_epoch: PolicyEpoch,
+    pub capability_epoch: CapabilityEpoch,
+}
+
+/// Brokered filesystem atomic regular-file rename/move request routed through [`HostCapProxy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFsRenameRequest {
+    pub root_handle: ResourceHandleId,
+    pub from_path: RelativeResourcePath,
+    pub to_path: RelativeResourcePath,
+    pub create_parents: bool,
+    pub overwrite: bool,
+    pub lease_epoch: LeaseEpoch,
+    pub policy_epoch: PolicyEpoch,
+    pub capability_epoch: CapabilityEpoch,
+}
+
 // ============================================================================
 // Tool Execution Context Helpers (Cooperative Cancel + Flow-Controlled Progress)
 // ============================================================================
@@ -485,6 +527,30 @@ pub trait Middleware: Send + Sync {
 pub trait HostCapProxy: Send + Sync {
     async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError>;
     async fn fs_list(&self, req: HostFsListRequest) -> Result<HostFsListResponse, SdkError>;
+
+    /// Atomically write a regular file beneath an authorized write-enabled root handle.
+    ///
+    /// Default implementation denies writes fail-closed so read-only capability proxies
+    /// never accidentally permit mutations.
+    async fn fs_write(&self, _req: HostFsWriteRequest) -> Result<HostFsWriteResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_write is not supported by this read-only HostCapProxy".into(),
+        ))
+    }
+
+    /// Remove a regular file beneath an authorized write-enabled root handle.
+    async fn fs_remove(&self, _req: HostFsRemoveRequest) -> Result<(), SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_remove is not supported by this read-only HostCapProxy".into(),
+        ))
+    }
+
+    /// Atomically rename/move a regular file beneath an authorized write-enabled root handle.
+    async fn fs_rename(&self, _req: HostFsRenameRequest) -> Result<(), SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_rename is not supported by this read-only HostCapProxy".into(),
+        ))
+    }
 }
 
 /// Host capability proxy that denies every call with the same reason, for code that must run
@@ -508,6 +574,18 @@ impl HostCapProxy for DenyAllHostCapProxy {
     }
 
     async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_write(&self, _req: HostFsWriteRequest) -> Result<HostFsWriteResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_remove(&self, _req: HostFsRemoveRequest) -> Result<(), SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_rename(&self, _req: HostFsRenameRequest) -> Result<(), SdkError> {
         Err(SdkError::CapabilityDenied(self.reason.to_owned()))
     }
 }

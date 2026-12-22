@@ -26,6 +26,7 @@ pub use terminal_text::{is_bidi_control, sanitize_terminal_text};
 pub use traits::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, HostCapProxy, HostFsDirEntry,
     HostFsListRequest, HostFsListResponse, HostFsReadRequest, HostFsReadResponse,
+    HostFsRemoveRequest, HostFsRenameRequest, HostFsWriteRequest, HostFsWriteResponse,
     HttpBrokerStreamResponse, HttpCredentialBroker, MemorySystem, Middleware, NoopProgressSink,
     ProgressReporter, ProgressSink, Provider, SessionStore, Tool, ToolExecutionContext,
     TrajectoryObserver, TrustedApprovalChannel,
