@@ -6,15 +6,18 @@
 //! over a distinct `TrustedApprovalChannel` so unprivileged frontends cannot self-approve.
 //! Public `EngineEvent`s contain NO secret-bearing fields or raw credentials.
 
-use crate::authority::ExecutionContextScope;
-use crate::ids::{
-    BlobRef, BranchId, ContentDigest, EffectId, EffectLifecycleState, EngineId, LeaseEpoch,
-    LogicalCallId, RunId, SessionId, TurnId,
-};
-use crate::memory::PromptContribution;
-use crate::tool::ToolProgressUpdate;
-use crate::turn::{ProviderFinishReason, ToolResultBlock};
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    authority::ExecutionContextScope,
+    ids::{
+        BlobRef, BranchId, ContentDigest, EffectId, EffectLifecycleState, EngineId, LeaseEpoch,
+        LogicalCallId, RunId, SessionId, TurnId,
+    },
+    memory::PromptContribution,
+    tool::ToolProgressUpdate,
+    turn::{ProviderFinishReason, ToolResultBlock},
+};
 
 /// Inbound command submitted by a frontend (CLI, TUI, ACP, Web) to the Session Coordinator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

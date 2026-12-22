@@ -37,53 +37,56 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex},
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId,
     CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, Continuation, ConversationId,
     DeliveryState, ExecutionContextScope, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse,
-    InjectionReceipt, LogicalCallId, MessageRole, ModuleId, MountMode, PromptCacheRoutingKey,
-    PromptPrefixFingerprint, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, ReplayAttachment, ReplayMode, RunId,
-    SchedulingClass, SecretHandleId, SessionId, SpanRange, SpeculationClass, ToolCallSpec,
-    ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TurnId, PROVIDER_ATTACHMENT_VERSION,
+    InjectionReceipt, LogicalCallId, MessageRole, ModuleId, MountMode, PROVIDER_ATTACHMENT_VERSION,
+    PromptCacheRoutingKey, PromptPrefixFingerprint, PromptRegion, ProviderAccountAffinity,
+    ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, ReplayAttachment,
+    ReplayMode, RunId, SchedulingClass, SecretHandleId, SessionId, SpanRange, SpeculationClass,
+    ToolCallSpec, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_kernel::{
-    admit_capability, check_fenced_cas, delegate_capabilities, delegate_strict_attenuate,
-    plan_compaction, AuthorityLayers, BranchId as KernelBranchId, CapFlags, CapabilitySet,
+    AuthorityLayers, BranchId as KernelBranchId, CapFlags, CapabilitySet,
     ConnectionEpoch as KernelConnectionEpoch, ContinuationStatus, Digest256, EntryKind,
     FencedWriteGuard, KernelError, LeaseEpoch as KernelLeaseEpoch, LeaseState, MoveState,
     QueueItemState, QueueKind, ResourceScope, Revision as KernelRevision, SessionArena,
-    SteeringQueue, WriterId as KernelWriterId,
+    SteeringQueue, WriterId as KernelWriterId, admit_capability, check_fenced_cas,
+    delegate_capabilities, delegate_strict_attenuate, plan_compaction,
 };
 use oms_provider_anthropic::{
-    compute_projection_digest as compute_anthropic_projection_digest,
-    encode_messages_request_with_options, store_verified_payload as store_anthropic_payload,
     AnthropicCacheTtl, AnthropicMessagesConfig, AnthropicMessagesProvider,
     AnthropicSignedBlockKind, AnthropicSignedBlocksPayload, AnthropicThinkingConfig,
-    BreakpointTarget, EncodeOptions as AnthropicEncodeOptions, FixedClock as AnthropicFixedClock,
-    VerbatimJson, VerbatimSignedBlock, CACHE_LOOKBACK_BLOCKS, COMPACTION_BETA,
-    DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, INTERLEAVED_THINKING_BETA, MAX_CACHE_BREAKPOINTS,
-    PROVIDER_MODULE_ID as ANTHROPIC_PROVIDER_ID,
+    BreakpointTarget, CACHE_LOOKBACK_BLOCKS, COMPACTION_BETA, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
+    EncodeOptions as AnthropicEncodeOptions, FixedClock as AnthropicFixedClock,
+    INTERLEAVED_THINKING_BETA, MAX_CACHE_BREAKPOINTS, PROVIDER_MODULE_ID as ANTHROPIC_PROVIDER_ID,
+    VerbatimJson, VerbatimSignedBlock,
+    compute_projection_digest as compute_anthropic_projection_digest,
+    encode_messages_request_with_options, store_verified_payload as store_anthropic_payload,
 };
 use oms_provider_google::{
-    compute_projection_digest as compute_google_projection_digest,
-    encode_generate_content_request_with_options, EncodeOptions as GoogleEncodeOptions,
+    DEFAULT_GOOGLE_API_BASE_URL, EncodeOptions as GoogleEncodeOptions,
     FixedClock as GoogleFixedClock, GoogleGeminiConfig, GoogleGeminiProvider, GoogleThinkingConfig,
-    GoogleThinkingLevel, DEFAULT_GOOGLE_API_BASE_URL,
+    GoogleThinkingLevel, compute_projection_digest as compute_google_projection_digest,
+    encode_generate_content_request_with_options,
 };
 use oms_provider_openai::{
-    compute_projection_digest as compute_openai_projection_digest,
-    encode_responses_request_with_options, Clock as OpenAiClock,
-    EncodeOptions as OpenAiEncodeOptions, FallbackReason, FixedClock as OpenAiFixedClock,
+    Clock as OpenAiClock, DEFAULT_OPENAI_RESPONSES_ENDPOINT, EncodeOptions as OpenAiEncodeOptions,
+    FallbackReason, FixedClock as OpenAiFixedClock,
     InMemoryContributionResolver as OpenAiContributionResolver, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, RequestReplayStrategy, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
-    PROVIDER_MODULE_ID as OPENAI_PROVIDER_ID,
+    OpenAiResponsesProvider, PROVIDER_MODULE_ID as OPENAI_PROVIDER_ID, RequestReplayStrategy,
+    compute_projection_digest as compute_openai_projection_digest,
+    encode_responses_request_with_options,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 // ============================================================================
@@ -614,7 +617,10 @@ async fn fixture_1_anthropic_signed_replay_and_cross_provider_switch() {
     oa_plan_turn2.replay_attachments = turn1_res.replay_attachments.clone();
 
     let (tx2_oa, _rx2_oa) = mpsc::channel(32);
-    let oa_turn2_res = oa_provider.stream_turn(oa_plan_turn2, tx2_oa).await.unwrap();
+    let oa_turn2_res = oa_provider
+        .stream_turn(oa_plan_turn2, tx2_oa)
+        .await
+        .unwrap();
     assert_eq!(oa_turn2_res.finish_reason, ProviderFinishReason::Stop);
     assert_eq!(
         oa_turn2_res.assistant_content,
@@ -630,15 +636,21 @@ async fn fixture_1_anthropic_signed_replay_and_cross_provider_switch() {
 
     // Verify canonical messages replayed cleanly on OpenAI (`user`, `assistant`, `function_call`, `function_call_output`).
     let oa_inputs = oa_json["input"].as_array().unwrap();
-    assert!(oa_inputs
-        .iter()
-        .any(|item| item["role"] == "user" && item["content"][0]["text"] == "Inspect Cargo.toml"));
-    assert!(oa_inputs
-        .iter()
-        .any(|item| item["type"] == "function_call" && item["call_id"] == "toolu_diff_01"));
-    assert!(oa_inputs
-        .iter()
-        .any(|item| item["type"] == "function_call_output" && item["call_id"] == "toolu_diff_01"));
+    assert!(
+        oa_inputs.iter().any(
+            |item| item["role"] == "user" && item["content"][0]["text"] == "Inspect Cargo.toml"
+        )
+    );
+    assert!(
+        oa_inputs
+            .iter()
+            .any(|item| item["type"] == "function_call" && item["call_id"] == "toolu_diff_01")
+    );
+    assert!(
+        oa_inputs.iter().any(
+            |item| item["type"] == "function_call_output" && item["call_id"] == "toolu_diff_01"
+        )
+    );
 
     // ZERO Anthropic signed/encrypted JSON garbage or reasoning plaintext downgrade in OpenAI wire payload!
     for forbidden in [
@@ -666,8 +678,9 @@ async fn fixture_1_anthropic_signed_replay_and_cross_provider_switch() {
     let google_turn2_sse = concat!(
         "data: {\"responseId\":\"gem_switched_02\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Switched cleanly to Google Gemini.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":110,\"candidatesTokenCount\":9,\"totalTokenCount\":119}}\n\n"
     );
-    let google_url =
-        format!("{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
+    let google_url = format!(
+        "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
     let google_broker = Arc::new(RecordingHttpBroker::new(vec![sse_response(
         &google_url,
         google_turn2_sse,
@@ -726,19 +739,23 @@ async fn fixture_1_anthropic_signed_replay_and_cross_provider_switch() {
     assert_eq!(contents.len(), 3);
     assert_eq!(contents[0]["role"], "user");
     assert_eq!(contents[1]["role"], "model");
-    assert!(contents[1]["parts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|p| p["functionCall"]["name"] == "read_file"
-            && p["functionCall"]["id"] == "toolu_diff_01"));
+    assert!(
+        contents[1]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["functionCall"]["name"] == "read_file"
+                && p["functionCall"]["id"] == "toolu_diff_01")
+    );
     assert_eq!(contents[2]["role"], "user");
-    assert!(contents[2]["parts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|p| p["functionResponse"]["name"] == "read_file"
-            && p["functionResponse"]["id"] == "toolu_diff_01"));
+    assert!(
+        contents[2]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["functionResponse"]["name"] == "read_file"
+                && p["functionResponse"]["id"] == "toolu_diff_01")
+    );
 
     // ZERO fake `thoughtSignature`, ZERO Anthropic signature bytes, ZERO encrypted/compaction leakage!
     for forbidden in [
@@ -1094,9 +1111,11 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
 
     // Atomic exchange groups MUST include both historical Turn 7 `[hist_tool_asst_entry, hist_tool_res_entry]`
     // and the trailing 16-tool batch `[batch16_asst_entry, batch16_tool_entry_a, batch16_tool_entry_b]`.
-    assert!(constraints
-        .atomic_exchange_groups
-        .contains(&vec![hist_tool_asst_entry, hist_tool_res_entry]));
+    assert!(
+        constraints
+            .atomic_exchange_groups
+            .contains(&vec![hist_tool_asst_entry, hist_tool_res_entry])
+    );
     assert!(constraints.atomic_exchange_groups.contains(&vec![
         batch16_asst_entry,
         batch16_tool_entry_a,
@@ -1205,11 +1224,13 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
         assert_eq!(tr["tool_use_id"], format!("toolu_par16_{i:02}"));
     }
     assert_eq!(merged_tool_results[11]["is_error"], true);
-    assert!(!merged_tool_results[11]["content"]
-        .as_str()
-        .unwrap()
-        .trim()
-        .is_empty());
+    assert!(
+        !merged_tool_results[11]["content"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
 
     // 3. Pure Message-Only Exhaustion Sub-check (no system, no tools, 30 turns = 60 blocks):
     //    All 4 breakpoint slots are allocated to message exchange boundaries within valid lookback steps,
@@ -1380,10 +1401,11 @@ async fn fixture_3_openai_native_compaction_replace_prefix_vs_append_delta() {
     let res1 = provider.stream_turn(plan1, tx1).await.unwrap();
 
     // Verify Turn 1 produced AppendDelta + CorrelationMetadata and captured encrypted Reasoning.
-    assert!(res1
-        .replay_attachments
-        .iter()
-        .any(|a| a.replay_mode == ReplayMode::AppendDelta && a.covered_entries == vec![1, 2]));
+    assert!(
+        res1.replay_attachments
+            .iter()
+            .any(|a| a.replay_mode == ReplayMode::AppendDelta && a.covered_entries == vec![1, 2])
+    );
     assert!(res1.assistant_content.iter().any(|b| matches!(
         b,
         ContentBlock::Reasoning { text, signature: Some(sig) }
@@ -1611,7 +1633,10 @@ async fn fixture_3_openai_native_compaction_replace_prefix_vs_append_delta() {
 
     // Execute Turn 3 on `OpenAiResponsesProvider` to establish the compacted baseline response.
     let (tx3, _rx3) = mpsc::channel(32);
-    let res3 = provider.stream_turn(compacted_plan_t3.clone(), tx3).await.unwrap();
+    let res3 = provider
+        .stream_turn(compacted_plan_t3.clone(), tx3)
+        .await
+        .unwrap();
     let compacted_cont = res3.continuation.expect("compacted epoch continuation");
     assert_eq!(
         compacted_cont.previous_response_id.as_deref(),
@@ -2452,7 +2477,10 @@ async fn fixture_5_subagent_six_identity_separation_and_fork_cache_eligibility()
     // Verify all 6 identities behave cleanly:
     // - Shares `ProviderAccountAffinity` & `PromptCacheRoutingKey`
     // - Differs on `SessionId`, `ConversationId`, `PromptPrefixFingerprint`, and `AuthorizationDomain`!
-    assert_eq!(sibling_ident.account_affinity, parent_ident.account_affinity);
+    assert_eq!(
+        sibling_ident.account_affinity,
+        parent_ident.account_affinity
+    );
     assert_eq!(
         sibling_ident.cache_routing_key,
         parent_ident.cache_routing_key
@@ -2778,8 +2806,7 @@ async fn fixture_5_subagent_six_identity_separation_and_fork_cache_eligibility()
     );
 
     // 5C. System instructions change -> changes `PromptPrefixFingerprint` across all 3 providers!
-    let updated_instructions =
-        "You are a security-auditor subagent with strict read-only focus.";
+    let updated_instructions = "You are a security-auditor subagent with strict read-only focus.";
     let instr_oa_cfg = fork_oa_cfg
         .clone()
         .with_instructions_override(updated_instructions);

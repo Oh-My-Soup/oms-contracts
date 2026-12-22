@@ -5,32 +5,38 @@
 //! cancellation, and mid-invocation `HostCall` callbacks (`fs_read` / `fs_list`)
 //! backed by [`HostCapProxy`].
 
-use crate::error::SdkError;
-use crate::traits::{
-    CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, ProgressReporter, ProgressSink, Tool,
-    ToolExecutionContext,
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
 };
+
 use async_trait::async_trait;
 use oms_contracts::{
     AuthorizationBinding, CapabilitySpec, ConnectionEpoch, ContractSlot, LogicalCallId,
-    RelativeResourcePath, ResourceHandleId, ToolDescriptor, ToolInvocation, ToolOutput,
-    ToolProgressUpdate, TrustClass, RPC_PROTOCOL_VERSION, RPC_PROTOCOL_WIRE_VERSION,
-};
-use oms_wire::proto::{
-    self, data, finish, host_call, host_reply, open, HandshakeInfo, WireFaultCode, WireHostOpKind,
-    WireNonExecutionProof,
+    RPC_PROTOCOL_VERSION, RPC_PROTOCOL_WIRE_VERSION, RelativeResourcePath, ResourceHandleId,
+    ToolDescriptor, ToolInvocation, ToolOutput, ToolProgressUpdate, TrustClass,
 };
 use oms_wire::{
-    open_tool_invoke, open_tool_list, tool_descriptor_from_wire, tool_descriptor_to_wire,
-    tool_invocation_from_wire, tool_output_from_wire, tool_output_to_wire, trust_class_to_wire,
     CancelOutcome, InboundInvocation, InboundInvocationContext, IncomingHostCall,
     InvocationCancelHandle, InvocationEvent, InvocationHandle, RpcEndpoint, WireDeadlines,
-    WireError, WireLimits,
+    WireError, WireLimits, open_tool_invoke, open_tool_list,
+    proto::{
+        self, HandshakeInfo, WireFaultCode, WireHostOpKind, WireNonExecutionProof, data, finish,
+        host_call, host_reply, open,
+    },
+    tool_descriptor_from_wire, tool_descriptor_to_wire, tool_invocation_from_wire,
+    tool_output_from_wire, tool_output_to_wire, trust_class_to_wire,
 };
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::{
+    error::SdkError,
+    traits::{
+        CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
+        HostFsReadRequest, HostFsReadResponse, ProgressReporter, ProgressSink, Tool,
+        ToolExecutionContext,
+    },
+};
 
 /// Construct a validated [`HandshakeInfo`] populated from module metadata and [`WireLimits`].
 pub fn default_handshake_info(
@@ -1000,10 +1006,7 @@ async fn dispatch_host_call(
         }
 
         None => {
-            let _ = cb.reply_error(
-                WireFaultCode::ProtocolViolation,
-                "HostCall missing payload",
-            );
+            let _ = cb.reply_error(WireFaultCode::ProtocolViolation, "HostCall missing payload");
         }
     }
 }

@@ -16,6 +16,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    io::Cursor,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, AuthorizationBinding, BlobRef, BranchId, CapabilityEpoch,
@@ -26,25 +36,20 @@ use oms_contracts::{
     ToolDescriptor, ToolInvocation, ToolOutput, TrustClass, TurnId,
 };
 use oms_sdk::{
-    default_handshake_info, CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest,
-    HostFsListResponse, HostFsReadRequest, HostFsReadResponse, RpcToolClient, RpcToolServer,
-    SdkError, Tool, ToolExecutionContext, ToolStreamEvent,
-};
-use oms_wire::proto::{
-    self, data, envelope::Body, finish, host_call, host_reply, open, Envelope, WireApprovalSeverity,
-    WireFaultCode, WireHostOpKind, WireMountMode, WireNonExecutionProof, WireSchedulingClass,
-    WireSpeculationClass, WireToolDescriptor, WireTrustClass,
+    CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, RpcToolClient, RpcToolServer, SdkError, Tool,
+    ToolExecutionContext, ToolStreamEvent, default_handshake_info,
 };
 use oms_wire::{
-    open_tool_list, read_frame, write_frame, write_raw_framed_bytes, InvocationEvent, RpcEndpoint,
-    WireDeadlines, WireError, WireLimits,
+    InvocationEvent, RpcEndpoint, WireDeadlines, WireError, WireLimits, open_tool_list,
+    proto::{
+        self, Envelope, WireApprovalSeverity, WireFaultCode, WireHostOpKind, WireMountMode,
+        WireNonExecutionProof, WireSchedulingClass, WireSpeculationClass, WireToolDescriptor,
+        WireTrustClass, data, envelope::Body, finish, host_call, host_reply, open,
+    },
+    read_frame, write_frame, write_raw_framed_bytes,
 };
 use prost::Message;
-use std::collections::BTreeMap;
-use std::io::Cursor;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 // ============================================================================
@@ -80,7 +85,10 @@ struct InMemoryHostCapProxy {
 impl InMemoryHostCapProxy {
     fn new(root: &str, lease_epoch: u64) -> Self {
         let mut files = BTreeMap::new();
-        files.insert("README.md".to_owned(), b"Hello from OMS v2 brokered FS!".to_vec());
+        files.insert(
+            "README.md".to_owned(),
+            b"Hello from OMS v2 brokered FS!".to_vec(),
+        );
         files.insert(
             "src/main.rs".to_owned(),
             b"fn main() { println!(\"confined\"); }\n".to_vec(),
@@ -219,7 +227,9 @@ impl Tool for BrokeredReadTool {
         let root_handle = ResourceHandleId::new(root_str)?;
         let rel_path = RelativeResourcePath::parse(path_str)?;
 
-        ctx.progress.emit("listing workspace", Some(1), Some(2)).await?;
+        ctx.progress
+            .emit("listing workspace", Some(1), Some(2))
+            .await?;
 
         // Mid-invocation HostCall #1: fs_list
         let list_resp = ctx
@@ -398,7 +408,9 @@ async fn test_1_framing_roundtrip_oversized_prealloc_and_fail_closed_enums() {
             parent_request_id: 0,
             stream_id: 1,
             sequence: 0,
-            body: Some(Body::WindowUpdate(proto::WindowUpdate { credit_bytes: 512 })),
+            body: Some(Body::WindowUpdate(proto::WindowUpdate {
+                credit_bytes: 512,
+            })),
         },
         Envelope {
             connection_epoch: 10,
@@ -798,7 +810,10 @@ async fn test_2_scenario_9_mid_invocation_host_call_callbacks_zero_deadlock() {
             }
         }
     }
-    assert_eq!(terminal_count, 1, "must receive exactly one terminal outcome");
+    assert_eq!(
+        terminal_count, 1,
+        "must receive exactly one terminal outcome"
+    );
     assert!(stream.next_event().await.is_none());
     assert_eq!(
         progress_messages,
@@ -818,7 +833,11 @@ async fn test_2_scenario_9_mid_invocation_host_call_callbacks_zero_deadlock() {
     // over the exact same duplex connection with zero deadlock!
     let mut futs = Vec::new();
     for i in 0..4u64 {
-        let path = if i % 2 == 0 { "README.md" } else { "src/main.rs" };
+        let path = if i % 2 == 0 {
+            "README.md"
+        } else {
+            "src/main.rs"
+        };
         let inv = ToolInvocation {
             logical_call_id: LogicalCallId::new(10 + i),
             tool_id: "brokered_read".into(),
@@ -919,7 +938,8 @@ where
 // ============================================================================
 
 #[tokio::test]
-async fn test_3a_scenario_8_malicious_credit_violation_triggers_deterministic_fault_and_bounds_memory() {
+async fn test_3a_scenario_8_malicious_credit_violation_triggers_deterministic_fault_and_bounds_memory()
+ {
     let limits = WireLimits {
         max_frame_bytes: 8192,
         initial_stream_window_bytes: 512,
@@ -939,7 +959,9 @@ async fn test_3a_scenario_8_malicious_credit_violation_triggers_deterministic_fa
 
     let peer_limits = limits.clone();
     let peer_task = tokio::spawn(async move {
-        let _hello = perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits).await;
+        let _hello =
+            perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                .await;
 
         // Read the Host's Open frame.
         let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
@@ -1026,10 +1048,7 @@ async fn test_3a_scenario_8_malicious_credit_violation_triggers_deterministic_fa
         .expect("peer task finished")
         .expect("peer task ok")
         .expect("peer MUST observe typed Fault frame");
-    assert_eq!(
-        peer_fault.code,
-        WireFaultCode::FlowControlViolation as i32
-    );
+    assert_eq!(peer_fault.code, WireFaultCode::FlowControlViolation as i32);
     assert!(peer_fault.fatal);
 }
 
@@ -1209,7 +1228,9 @@ async fn test_4a_r17_silent_stalled_peer_synthesizes_exact_one_terminal_per_open
     // Every single open stream receives EXACTLY ONE local terminal outcome!
     for (idx, ev) in [(1, e1), (2, e2), (3, e3)] {
         match ev {
-            Some(InvocationEvent::Terminal(Err(WireError::InvocationDeadlineExceeded { .. }))) => {}
+            Some(InvocationEvent::Terminal(Err(WireError::InvocationDeadlineExceeded {
+                ..
+            }))) => {}
             other => panic!("stream {idx} expected InvocationDeadlineExceeded, got {other:?}"),
         }
     }
@@ -1524,7 +1545,8 @@ async fn test_5a_stale_connection_epoch_rejected_mid_session_and_handshake() {
 
             // Peer should receive Fault(EpochMismatch).
             let mut fault_code = None;
-            while let Ok(Some((env, _))) = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await
+            while let Ok(Some((env, _))) =
+                read_frame(&mut peer_r, peer_limits.max_frame_bytes).await
             {
                 if let Some(Body::Fault(f)) = env.body {
                     fault_code = Some(f.code);
@@ -1623,8 +1645,14 @@ async fn test_5b_request_id_parity_sequence_order_and_duplicate_finish_rejection
         let handle = endpoint
             .open_invocation(open_tool_list(limits.initial_stream_window_bytes))
             .unwrap();
-        let err = handle.wait_finish().await.expect_err("wrong parity rejected");
-        assert!(matches!(err, WireError::UnauthorizedRequestId { request_id: 99, .. }));
+        let err = handle
+            .wait_finish()
+            .await
+            .expect_err("wrong parity rejected");
+        assert!(matches!(
+            err,
+            WireError::UnauthorizedRequestId { request_id: 99, .. }
+        ));
         let _ = peer.await;
     }
 
@@ -1875,7 +1903,10 @@ async fn test_5c_callback_depth_and_orphan_parent_request_id_rejected() {
             .wait_finish()
             .await
             .expect_err("orphan parent_request_id must fail");
-        assert!(matches!(err, WireError::UnauthorizedRequestId { request_id: 2, .. }));
+        assert!(matches!(
+            err,
+            WireError::UnauthorizedRequestId { request_id: 2, .. }
+        ));
         let _ = peer.await;
     }
 }
@@ -1969,7 +2000,10 @@ root_handle = "workspace-root"
         assert!(r.validate_delivery_invariants().is_err());
     }
     // Acknowledged / CanonicallyAdopted REQUIRE delivered_at_unix_ms!
-    for good_state in [DeliveryState::Acknowledged, DeliveryState::CanonicallyAdopted] {
+    for good_state in [
+        DeliveryState::Acknowledged,
+        DeliveryState::CanonicallyAdopted,
+    ] {
         let mut r = base_receipt.clone();
         r.delivery_state = good_state;
         r.delivered_at_unix_ms = None;
@@ -2140,15 +2174,16 @@ impl Tool for ConfigurableHostCallTool {
         invocation: ToolInvocation,
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
-        let op = invocation.arguments_json["op"].as_str().unwrap_or("fs_read");
+        let op = invocation.arguments_json["op"]
+            .as_str()
+            .unwrap_or("fs_read");
         let root_handle = ResourceHandleId::new(
             invocation.arguments_json["root_handle"]
                 .as_str()
                 .unwrap_or("workspace-root"),
         )?;
-        let relative_path = RelativeResourcePath::parse(
-            invocation.arguments_json["path"].as_str().unwrap_or(""),
-        )?;
+        let relative_path =
+            RelativeResourcePath::parse(invocation.arguments_json["path"].as_str().unwrap_or(""))?;
         let wire_lease = LeaseEpoch::new(
             invocation.arguments_json["wire_lease"]
                 .as_u64()
@@ -2159,11 +2194,8 @@ impl Tool for ConfigurableHostCallTool {
                 .as_u64()
                 .unwrap_or(1),
         );
-        let wire_cap = CapabilityEpoch::new(
-            invocation.arguments_json["wire_cap"]
-                .as_u64()
-                .unwrap_or(1),
-        );
+        let wire_cap =
+            CapabilityEpoch::new(invocation.arguments_json["wire_cap"].as_u64().unwrap_or(1));
 
         match op {
             "fs_read" => {
@@ -2382,7 +2414,12 @@ async fn test_7a_c1_forged_wire_epochs_cannot_bypass_stale_host_binding_and_no_e
         })
         .await
         .expect("live host binding must override bogus wire epochs and succeed");
-    assert_eq!(ok_out.content_blocks, vec![ContentBlock::Text { text: "root readme".into() }]);
+    assert_eq!(
+        ok_out.content_blocks,
+        vec![ContentBlock::Text {
+            text: "root readme".into()
+        }]
+    );
     assert_eq!(proxy.take_observed_epochs(), vec![(777, 888, 999)]);
 
     client.shutdown();
@@ -2394,13 +2431,13 @@ async fn test_7a_c1_forged_wire_epochs_cannot_bypass_stale_host_binding_and_no_e
     let (hr2, hw2) = tokio::io::split(host_s2);
     let (pr2, pw2) = tokio::io::split(plugin_s2);
     let last_err2 = Arc::new(Mutex::new(None));
-    let server2 = RpcToolServer::new(plugin_handshake(&WireLimits::default()))
-        .with_tool(Arc::new(ConfigurableHostCallTool {
+    let server2 = RpcToolServer::new(plugin_handshake(&WireLimits::default())).with_tool(Arc::new(
+        ConfigurableHostCallTool {
             last_host_reply_error: Arc::clone(&last_err2),
-        }));
-    let server_task2 = tokio::spawn(async move {
-        server2.serve(pr2, pw2, ConnectionEpoch::new(702)).await
-    });
+        },
+    ));
+    let server_task2 =
+        tokio::spawn(async move { server2.serve(pr2, pw2, ConnectionEpoch::new(702)).await });
 
     let mut wrapped_proxy = RecordingEpochHostCapProxy::new("workspace-root", 555, 666, 777);
     wrapped_proxy.wrap_epoch_err_as_capability_denied = true;
@@ -2511,7 +2548,9 @@ async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_befor
         (
             "non-FsRead grant only must fail closed",
             Some(test_binding(2, 1, 1, 1)),
-            vec![CapabilitySpec::SessionRead { session_scope: None }],
+            vec![CapabilitySpec::SessionRead {
+                session_scope: None,
+            }],
             serde_json::json!({"op": "fs_read", "root_handle": "workspace-root", "path": "README.md", "max_bytes": 32}),
             "capability denied by host grant",
         ),
@@ -2698,7 +2737,8 @@ async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_befor
         ),
     ];
 
-    for (idx, (label, binding, caps, args, expected_reply)) in denied_cases.into_iter().enumerate() {
+    for (idx, (label, binding, caps, args, expected_reply)) in denied_cases.into_iter().enumerate()
+    {
         *last_err.lock().unwrap() = None;
         let err = client
             .invoke_tool(ToolInvocation {
@@ -2760,7 +2800,12 @@ async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_befor
         })
         .await
         .expect("authorized docs/guide.md read must succeed");
-    assert_eq!(read_ok.content_blocks, vec![ContentBlock::Text { text: "guide".into() }]);
+    assert_eq!(
+        read_ok.content_blocks,
+        vec![ContentBlock::Text {
+            text: "guide".into()
+        }]
+    );
 
     let list_ok = client
         .invoke_tool(ToolInvocation {
@@ -2779,7 +2824,12 @@ async fn test_7b_c1_missing_binding_and_capability_containment_fail_closed_befor
         })
         .await
         .expect("authorized docs fs_list must succeed");
-    assert_eq!(list_ok.content_blocks, vec![ContentBlock::Text { text: "entries=1".into() }]);
+    assert_eq!(
+        list_ok.content_blocks,
+        vec![ContentBlock::Text {
+            text: "entries=1".into()
+        }]
+    );
     assert_eq!(proxy.total_calls(), 2);
 
     client.shutdown();
@@ -2801,9 +2851,8 @@ async fn test_7c_c1_orphan_or_unregistered_parent_host_call_fails_closed_before_
     // NO entry in `RpcToolClient.active_invocations`!).
     let peer_limits = limits.clone();
     let peer_task = tokio::spawn(async move {
-        let _ =
-            perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
-                .await;
+        let _ = perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+            .await;
         let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
             .await
             .unwrap()
@@ -3029,7 +3078,9 @@ async fn test_8a_m5_cancelled_send_data_does_not_leak_pending_count_or_stall_fin
         parent_request_id: 0,
         stream_id: 1,
         sequence: 0,
-        body: Some(Body::Open(open_tool_list(limits.initial_stream_window_bytes))),
+        body: Some(Body::Open(open_tool_list(
+            limits.initial_stream_window_bytes,
+        ))),
     };
     write_frame(&mut raw_host_w, &open_env, limits.max_frame_bytes)
         .await
@@ -3071,13 +3122,21 @@ async fn test_8a_m5_cancelled_send_data_does_not_leak_pending_count_or_stall_fin
         }
     }
 
-    assert_eq!(observed_seqs, vec![0, 1, 2], "sequence numbers must be strictly contiguous");
+    assert_eq!(
+        observed_seqs,
+        vec![0, 1, 2],
+        "sequence numbers must be strictly contiguous"
+    );
     assert_eq!(
         observed_data_bytes,
         vec![(0x11, 512), (0x22, 512), (0x44, 64)],
         "cancelled frame 0x33 must never be transmitted"
     );
-    assert_eq!(finish_seq, Some(3), "Finish sequence must immediately follow last Data");
+    assert_eq!(
+        finish_seq,
+        Some(3),
+        "Finish sequence must immediately follow last Data"
+    );
     assert_eq!(finish_payload, Some(b"clean-finish".to_vec()));
 
     let plugin = tokio::time::timeout(Duration::from_secs(2), plugin_task)
@@ -3273,7 +3332,8 @@ async fn test_8b_m5_dropping_unfinished_invocation_handle_keeps_sibling_stream_h
             .with_tool(Arc::new(SlowStreamingTool))
             .with_limits(limits.clone())
             .with_deadlines(deadlines.clone());
-        let server_task = tokio::spawn(async move { server.serve(plugin_r, plugin_w, epoch).await });
+        let server_task =
+            tokio::spawn(async move { server.serve(plugin_r, plugin_w, epoch).await });
 
         let proxy = Arc::new(RecordingEpochHostCapProxy::new("workspace-root", 1, 1, 1));
         let client = RpcToolClient::connect(
@@ -3361,13 +3421,9 @@ async fn test_8b_m5_dropping_unfinished_invocation_handle_keeps_sibling_stream_h
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
         let peer_limits = limits.clone();
         let peer_task = tokio::spawn(async move {
-            let _ = perform_raw_peer_handshake(
-                &mut peer_r,
-                &mut peer_w,
-                epoch.as_u64(),
-                &peer_limits,
-            )
-            .await;
+            let _ =
+                perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                    .await;
 
             // Read Open #1 and Open #2.
             let (open1, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
@@ -3521,7 +3577,9 @@ async fn test_8b_m5_dropping_unfinished_invocation_handle_keeps_sibling_stream_h
             })) => {
                 assert_eq!(err.code, WireFaultCode::CapabilityDenied as i32);
             }
-            other => panic!("expected CapabilityDenied HostReply for dropped stream, got {other:?}"),
+            other => {
+                panic!("expected CapabilityDenied HostReply for dropped stream, got {other:?}")
+            }
         }
         assert_eq!(
             proxy.total_calls(),
@@ -3550,7 +3608,8 @@ fn test_9a_h7_m7_engine_event_reasoning_delta_and_turn_failed_roundtrip() {
         turn_id: TurnId::new(5),
         delta: "analyzing dependency graph".to_owned(),
     };
-    let reasoning_json = serde_json::to_value(&reasoning).expect("serialize AssistantReasoningDelta");
+    let reasoning_json =
+        serde_json::to_value(&reasoning).expect("serialize AssistantReasoningDelta");
     assert_eq!(reasoning_json["event"], "assistant_reasoning_delta");
     assert_eq!(reasoning_json["session_id"], 7);
     assert_eq!(reasoning_json["run_id"], 2);
@@ -3700,7 +3759,8 @@ async fn test_9c_m19_m20_sdk_error_cancelled_and_timed_out_rpc_roundtrip() {
         fn descriptor(&self) -> ToolDescriptor {
             ToolDescriptor {
                 tool_id: "error_mode_tool".into(),
-                description: "Returns requested SdkError classification or blocks for cancel".into(),
+                description: "Returns requested SdkError classification or blocks for cancel"
+                    .into(),
                 input_schema_json: serde_json::json!({"type": "object"}),
                 scheduling_class: SchedulingClass::Read,
                 conflict_footprint: None,
@@ -3865,13 +3925,9 @@ async fn test_9d_m21_concurrent_cancel_handles_all_receive_actual_cancel_ack() {
         let (release_fault_tx, release_fault_rx) = tokio::sync::oneshot::channel::<()>();
         let peer_limits = limits.clone();
         let peer_task = tokio::spawn(async move {
-            let _ = perform_raw_peer_handshake(
-                &mut peer_r,
-                &mut peer_w,
-                epoch.as_u64(),
-                &peer_limits,
-            )
-            .await;
+            let _ =
+                perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                    .await;
 
             // Read Open
             let (open_env, _) = read_frame(&mut peer_r, peer_limits.max_frame_bytes)
@@ -3998,7 +4054,10 @@ async fn test_9d_m21_concurrent_cancel_handles_all_receive_actual_cancel_ack() {
         assert_eq!(r4, expected);
 
         let _ = release_fault_tx.send(());
-        let term = handle.wait_finish().await.expect_err("stream ends with Cancelled fault");
+        let term = handle
+            .wait_finish()
+            .await
+            .expect_err("stream ends with Cancelled fault");
         assert!(matches!(
             term,
             WireError::RemoteFault {
@@ -4031,13 +4090,9 @@ async fn test_9d_m21_concurrent_cancel_handles_all_receive_actual_cancel_ack() {
 
         let peer_limits = limits.clone();
         let peer_task = tokio::spawn(async move {
-            let _ = perform_raw_peer_handshake(
-                &mut peer_r,
-                &mut peer_w,
-                epoch.as_u64(),
-                &peer_limits,
-            )
-            .await;
+            let _ =
+                perform_raw_peer_handshake(&mut peer_r, &mut peer_w, epoch.as_u64(), &peer_limits)
+                    .await;
             // Read Open & Cancel, then deliberately ignore Cancel!
             let _ = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;
             let _ = read_frame(&mut peer_r, peer_limits.max_frame_bytes).await;

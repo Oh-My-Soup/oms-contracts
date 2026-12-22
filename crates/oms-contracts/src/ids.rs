@@ -5,10 +5,12 @@
 //! non-interchangeable types. Resource paths avoid raw OS `PathBuf`s and enforce
 //! lexical containment without `..`, absolute roots, backslashes, or NUL bytes.
 
-use crate::error::ContractError;
+use std::fmt;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use std::fmt;
+
+use crate::error::ContractError;
 
 macro_rules! define_checked_u64_id {
     ($(#[$meta:meta])* $name:ident, $label:expr) => {
@@ -55,59 +57,73 @@ macro_rules! define_checked_u64_id {
 // All 14 stable typed numeric identifiers from RFC-0001 §2.2.
 define_checked_u64_id!(
     /// Unique identifier for an engine instance / writer identity.
-    EngineId, "engine"
+    EngineId,
+    "engine"
 );
 define_checked_u64_id!(
     /// Unique identifier for a persisted conversation session.
-    SessionId, "session"
+    SessionId,
+    "session"
 );
 define_checked_u64_id!(
     /// Unique identifier for a conversation branch within a session.
-    BranchId, "branch"
+    BranchId,
+    "branch"
 );
 define_checked_u64_id!(
     /// Unique identifier for a single user-initiated execution run.
-    RunId, "run"
+    RunId,
+    "run"
 );
 define_checked_u64_id!(
     /// Unique identifier for an agent turn within a run.
-    TurnId, "turn"
+    TurnId,
+    "turn"
 );
 define_checked_u64_id!(
     /// Unique identifier for an attempt of a turn or retryable step.
-    AttemptId, "attempt"
+    AttemptId,
+    "attempt"
 );
 define_checked_u64_id!(
     /// Unique identifier for a tool execution batch within a turn.
-    BatchId, "batch"
+    BatchId,
+    "batch"
 );
 define_checked_u64_id!(
     /// OMS-internal unique tool call identifier (journal primary key; distinct from provider call ID).
-    LogicalCallId, "logical_call"
+    LogicalCallId,
+    "logical_call"
 );
 define_checked_u64_id!(
     /// Unique identifier for a linearized external effect in the Execution Journal.
-    EffectId, "effect"
+    EffectId,
+    "effect"
 );
 define_checked_u64_id!(
     /// Monotonic fencing epoch for session write leases (checked at broker pre-I/O & storage commit).
-    LeaseEpoch, "lease_epoch"
+    LeaseEpoch,
+    "lease_epoch"
 );
 define_checked_u64_id!(
     /// Monotonic epoch incremented on policy changes; invalidates stale approvals.
-    PolicyEpoch, "policy_epoch"
+    PolicyEpoch,
+    "policy_epoch"
 );
 define_checked_u64_id!(
     /// Monotonic epoch incremented on capability grant/revocation changes.
-    CapabilityEpoch, "capability_epoch"
+    CapabilityEpoch,
+    "capability_epoch"
 );
 define_checked_u64_id!(
     /// Unique identifier for a spawned module process or instance.
-    ModuleInstanceId, "module_instance"
+    ModuleInstanceId,
+    "module_instance"
 );
 define_checked_u64_id!(
     /// Monotonic epoch per RPC connection; rejects stale post-restart frames.
-    ConnectionEpoch, "connection_epoch"
+    ConnectionEpoch,
+    "connection_epoch"
 );
 
 /// Maximum byte length of bounded string identifiers for WIT compatibility.
@@ -171,63 +187,78 @@ macro_rules! define_bounded_string_id {
 
 define_bounded_string_id!(
     /// Cryptographic trust root identifier of a module store (distinct from local store aliases).
-    StoreTrustRootId, "store_trust_root_id"
+    StoreTrustRootId,
+    "store_trust_root_id"
 );
 define_bounded_string_id!(
     /// Cryptographically delegated publisher identity within a store.
-    PublisherId, "publisher_id"
+    PublisherId,
+    "publisher_id"
 );
 define_bounded_string_id!(
     /// Canonical module identifier (e.g. `"oms-tool-files"`).
-    ModuleId, "module_id"
+    ModuleId,
+    "module_id"
 );
 define_bounded_string_id!(
     /// Target triple (e.g. `"x86_64-unknown-linux-gnu"` or `"wasm32-wasip2"`).
-    TargetTriple, "target_triple"
+    TargetTriple,
+    "target_triple"
 );
 define_bounded_string_id!(
     /// Opaque host-brokered resource handle (e.g. an authorized root directory handle, NOT a raw OS path).
-    ResourceHandleId, "resource_handle_id"
+    ResourceHandleId,
+    "resource_handle_id"
 );
 define_bounded_string_id!(
     /// Opaque host-brokered secret handle (never raw secret bytes).
-    SecretHandleId, "secret_handle_id"
+    SecretHandleId,
+    "secret_handle_id"
 );
 define_bounded_string_id!(
     /// Content-addressed or storage-scoped immutable blob reference.
-    BlobRef, "blob_ref"
+    BlobRef,
+    "blob_ref"
 );
 define_bounded_string_id!(
     /// Provider-assigned native tool call correlation ID (distinct from `LogicalCallId`).
-    ProviderCallId, "provider_call_id"
+    ProviderCallId,
+    "provider_call_id"
 );
 define_bounded_string_id!(
     /// Provider-assigned native item ID (e.g. OpenAI Responses item ID).
-    ProviderItemId, "provider_item_id"
+    ProviderItemId,
+    "provider_item_id"
 );
 define_bounded_string_id!(
     /// Remote provider conversation ID (distinct from local `SessionId`).
-    ConversationId, "conversation_id"
+    ConversationId,
+    "conversation_id"
 );
 define_bounded_string_id!(
     /// Provider account affinity tag (RFC-0001 §4.4 subagent cache isolation).
-    ProviderAccountAffinity, "provider_account_affinity"
+    ProviderAccountAffinity,
+    "provider_account_affinity"
 );
 define_bounded_string_id!(
     /// Prompt cache routing key (distinct from credentials and authorization domain).
-    PromptCacheRoutingKey, "prompt_cache_routing_key"
+    PromptCacheRoutingKey,
+    "prompt_cache_routing_key"
 );
 define_bounded_string_id!(
     /// Prompt prefix fingerprint for cache sharing compatibility checks.
-    PromptPrefixFingerprint, "prompt_prefix_fingerprint"
+    PromptPrefixFingerprint,
+    "prompt_prefix_fingerprint"
 );
 define_bounded_string_id!(
     /// Authorization domain identifier (processes are never reused across incompatible domains).
-    AuthorizationDomain, "authorization_domain"
+    AuthorizationDomain,
+    "authorization_domain"
 );
 define_bounded_string_id!(
     /// Deterministic idempotency key (e.g. `(exchange_id, module_id)` for retention outbox).
-    IdempotencyKey, "idempotency_key"
+    IdempotencyKey,
+    "idempotency_key"
 );
 
 /// Validate and normalize a 64-character lowercase SHA-256 hex digest.

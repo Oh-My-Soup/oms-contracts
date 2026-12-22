@@ -9,7 +9,9 @@ pub mod rpc_tool;
 pub mod traits;
 
 pub use error::SdkError;
-pub use rpc_tool::{default_handshake_info, RpcToolClient, RpcToolServer, ToolInvocationStream, ToolStreamEvent};
+pub use rpc_tool::{
+    RpcToolClient, RpcToolServer, ToolInvocationStream, ToolStreamEvent, default_handshake_info,
+};
 pub use traits::{
     CancelSignal, HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse,
     HostFsReadRequest, HostFsReadResponse, HttpBrokerStreamResponse, HttpCredentialBroker,

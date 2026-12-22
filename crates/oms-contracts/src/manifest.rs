@@ -1,14 +1,17 @@
 //! Multi-interface `oms-module.toml` manifest, cryptographic `ModuleIdentity`,
 //! and enforceable `TrustClass` definitions (RFC-0001 §4.1, §4.3, §5.2).
 
-use crate::authority::CapabilitySpec;
-use crate::error::ContractError;
-use crate::ids::{
-    ArtifactDigest, ModuleId, PublisherId, RelativeResourcePath, StoreTrustRootId, TargetTriple,
-};
-use crate::versions::ContractSlot;
-use crate::wit::{MAX_CAPABILITIES_PER_GRANT, MAX_INTERFACES_PER_MANIFEST};
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    authority::CapabilitySpec,
+    error::ContractError,
+    ids::{
+        ArtifactDigest, ModuleId, PublisherId, RelativeResourcePath, StoreTrustRootId, TargetTriple,
+    },
+    versions::ContractSlot,
+    wit::{MAX_CAPABILITIES_PER_GRANT, MAX_INTERFACES_PER_MANIFEST},
+};
 
 /// Enforceable module execution trust class (RFC-0001 §4.3).
 ///

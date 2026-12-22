@@ -3,6 +3,7 @@ name = "oms-sdk"
 description = "Traits and RPC adapters for writing OMS modules"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -13,3 +14,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[lints]
+workspace = true

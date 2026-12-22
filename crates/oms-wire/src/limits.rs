@@ -30,9 +30,9 @@ pub struct WireLimits {
 impl Default for WireLimits {
     fn default() -> Self {
         Self {
-            max_frame_bytes: 1024 * 1024,          // 1 MiB
+            max_frame_bytes: 1024 * 1024,            // 1 MiB
             initial_stream_window_bytes: 256 * 1024, // 256 KiB
-            max_outstanding_bytes: 2 * 1024 * 1024, // 2 MiB
+            max_outstanding_bytes: 2 * 1024 * 1024,  // 2 MiB
             max_concurrent_invocations: 32,
             max_concurrent_callbacks: 16,
             max_callback_depth: 4,

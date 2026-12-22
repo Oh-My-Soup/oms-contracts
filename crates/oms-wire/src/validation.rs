@@ -1,25 +1,24 @@
 //! Fail-closed validation of security-sensitive Protobuf enums and conversions
 //! between `oms-contracts` domain DTOs and `oms-wire::proto` messages.
 
-use crate::error::WireError;
-use crate::proto::{
-    self, envelope::Body, finish, host_call, host_reply, open, Envelope, WireApprovalSeverity,
-    WireFaultCode, WireHostOpKind, WireMountMode, WireNonExecutionProof, WireSchedulingClass,
-    WireSpeculationClass, WireToolDescriptor, WireTrustClass,
-};
 use oms_contracts::{
     ApprovalSeverity, AuthorizationBinding, BranchId, CapabilitySpec, ConflictFootprint,
     ContentBlock, LogicalCallId, MountMode, SchedulingClass, SessionId, SpeculationClass,
     ToolArtifact, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass, TurnId,
 };
 
+use crate::{
+    error::WireError,
+    proto::{
+        self, Envelope, WireApprovalSeverity, WireFaultCode, WireHostOpKind, WireMountMode,
+        WireNonExecutionProof, WireSchedulingClass, WireSpeculationClass, WireToolDescriptor,
+        WireTrustClass, envelope::Body, finish, host_call, host_reply, open,
+    },
+};
+
 /// Decode a Protobuf `i32` into a security-sensitive enum, **failing closed** on
 /// both unknown wire values AND explicit `UNSPECIFIED = 0`.
-fn require_known_enum<T>(
-    field: &'static str,
-    raw: i32,
-    unspecified: T,
-) -> Result<T, WireError>
+fn require_known_enum<T>(field: &'static str, raw: i32, unspecified: T) -> Result<T, WireError>
 where
     T: TryFrom<i32> + PartialEq,
 {
@@ -38,10 +37,9 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
 
     match body {
         Body::Hello(hello) => {
-            let info = hello
-                .info
-                .as_ref()
-                .ok_or_else(|| WireError::ProtocolViolation("Hello missing HandshakeInfo".into()))?;
+            let info = hello.info.as_ref().ok_or_else(|| {
+                WireError::ProtocolViolation("Hello missing HandshakeInfo".into())
+            })?;
             require_known_enum(
                 "handshake_info.trust_class",
                 info.trust_class,
@@ -50,7 +48,9 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
         }
         Body::Open(open_msg) => {
             if open_msg.method.is_empty() {
-                return Err(WireError::ProtocolViolation("Open missing method name".into()));
+                return Err(WireError::ProtocolViolation(
+                    "Open missing method name".into(),
+                ));
             }
             if open_msg.payload.is_none() {
                 return Err(WireError::ProtocolViolation("Open missing payload".into()));
@@ -76,7 +76,9 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
             }
             Some(finish::Payload::ToolResult(_)) | Some(finish::Payload::RawPayload(_)) => {}
             None => {
-                return Err(WireError::ProtocolViolation("Finish missing payload".into()));
+                return Err(WireError::ProtocolViolation(
+                    "Finish missing payload".into(),
+                ));
             }
         },
         Body::Cancel(_) => {}
@@ -88,11 +90,8 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
             )?;
         }
         Body::HostCall(hc) => {
-            let op = require_known_enum(
-                "host_call.op_kind",
-                hc.op_kind,
-                WireHostOpKind::Unspecified,
-            )?;
+            let op =
+                require_known_enum("host_call.op_kind", hc.op_kind, WireHostOpKind::Unspecified)?;
             match (op, hc.payload.as_ref()) {
                 (WireHostOpKind::FsRead, Some(host_call::Payload::FsRead(_))) => {}
                 (WireHostOpKind::FsList, Some(host_call::Payload::FsList(_))) => {}
@@ -113,7 +112,9 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
             }
             Some(host_reply::Result::FsRead(_)) | Some(host_reply::Result::FsList(_)) => {}
             None => {
-                return Err(WireError::ProtocolViolation("HostReply missing result".into()));
+                return Err(WireError::ProtocolViolation(
+                    "HostReply missing result".into(),
+                ));
             }
         },
         Body::Fault(fault) => {

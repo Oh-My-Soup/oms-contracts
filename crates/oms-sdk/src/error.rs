@@ -1,8 +1,7 @@
 //! Error definitions for `oms-sdk`.
 
 use oms_contracts::ContractError;
-use oms_wire::proto::WireFaultCode;
-use oms_wire::WireError;
+use oms_wire::{WireError, proto::WireFaultCode};
 use thiserror::Error;
 
 /// Unified error type returned by `oms-sdk` slot traits and RPC adapters.

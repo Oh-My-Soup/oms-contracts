@@ -3,11 +3,14 @@
 //! Enforces `frame_length <= max_frame_bytes` **BEFORE allocating** any payload buffer,
 //! and validates all security-sensitive enums fail-closed upon decoding.
 
-use crate::error::WireError;
-use crate::proto::{self, Envelope};
-use crate::validation::validate_envelope;
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::{
+    error::WireError,
+    proto::{self, Envelope},
+    validation::validate_envelope,
+};
 
 /// Compute the deterministic byte charge for a `Data` frame used by byte-based
 /// `WindowUpdate` flow control.
@@ -68,8 +71,8 @@ where
         };
     }
 
-    let envelope = Envelope::decode(payload.as_slice())
-        .map_err(|e| WireError::Decode(e.to_string()))?;
+    let envelope =
+        Envelope::decode(payload.as_slice()).map_err(|e| WireError::Decode(e.to_string()))?;
 
     // Fail closed on unknown or UNSPECIFIED security-sensitive enums.
     validate_envelope(&envelope)?;

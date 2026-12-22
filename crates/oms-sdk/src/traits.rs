@@ -1,7 +1,8 @@
 //! Async Rust traits for all 6 OMS v2 modular slots plus host security brokers
 //! (RFC-0001 §4.1, §4.3, §4.4).
 
-use crate::error::SdkError;
+use std::{collections::BTreeMap, sync::Arc};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, BlobRef, BranchId, CanonicalMessage, CapabilityEpoch,
@@ -13,9 +14,9 @@ use oms_contracts::{
     TrajectoryEvent,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
+
+use crate::error::SdkError;
 
 // ============================================================================
 // Brokered Filesystem Callback DTOs (Opaque Handle + Validated Relative Path)

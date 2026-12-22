@@ -43,7 +43,10 @@ mod tests {
     fn embedded_wit_matches_disk_and_declares_expected_contract() {
         let dir = wit_dir();
         let file = wit_file();
-        assert!(dir.is_dir(), "wit_dir() must point to an existing directory");
+        assert!(
+            dir.is_dir(),
+            "wit_dir() must point to an existing directory"
+        );
         assert!(file.is_file(), "wit_file() must point to wit/oms.wit");
 
         let on_disk = std::fs::read_to_string(&file).expect("read wit/oms.wit from disk");
@@ -54,8 +57,9 @@ mod tests {
         assert!(OMS_WIT_SOURCE.contains("record fs-read-request"));
         assert!(OMS_WIT_SOURCE.contains("record fs-read-response"));
         assert!(
-            OMS_WIT_SOURCE
-                .contains("fs-read: func(req: fs-read-request) -> result<fs-read-response, string>;")
+            OMS_WIT_SOURCE.contains(
+                "fs-read: func(req: fs-read-request) -> result<fs-read-response, string>;"
+            )
         );
         assert!(OMS_WIT_SOURCE.contains("interface tool"));
         assert!(OMS_WIT_SOURCE.contains("record tool-descriptor"));

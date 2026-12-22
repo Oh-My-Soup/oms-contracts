@@ -6,13 +6,17 @@
 //! - [`ApprovalSeverity`] (user-facing UX ordering only — NOT security authority)
 //! - [`CapabilitySpec`] / [`CapabilityGrant`] (actual resource-scoped security authority)
 
-use crate::ids::{
-    ArtifactDigest, BranchId, CapabilityEpoch, ContentDigest, LeaseEpoch, LogicalCallId,
-    PolicyEpoch, RelativeResourcePath, ResourceHandleId, SecretHandleId, SessionId,
-};
-use crate::manifest::ModuleIdentity;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ids::{
+        ArtifactDigest, BranchId, CapabilityEpoch, ContentDigest, LeaseEpoch, LogicalCallId,
+        PolicyEpoch, RelativeResourcePath, ResourceHandleId, SecretHandleId, SessionId,
+    },
+    manifest::ModuleIdentity,
+};
 
 /// Execution concurrency scheduling class (RFC-0001 §3.2, §4.3, R6).
 ///

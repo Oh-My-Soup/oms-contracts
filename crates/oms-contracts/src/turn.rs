@@ -8,15 +8,18 @@
 //! - `ExecutionOwner` (`Host` vs `Provider`)
 //! - Durable `ReplayAttachment` vs ephemeral `Continuation` vs `ProjectionConstraints`.
 
-use crate::ids::{
-    AttemptId, AuthorizationDomain, BlobRef, BranchId, ConnectionEpoch, ContentDigest,
-    ConversationId, EffectLifecycleState, LogicalCallId, ModuleId, PromptCacheRoutingKey,
-    PromptPrefixFingerprint, ProviderAccountAffinity, ProviderCallId, ProviderItemId, RunId,
-    SessionId, TurnId,
-};
-use crate::memory::InjectionReceipt;
-use crate::tool::{ToolDescriptor, ToolOutput};
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    ids::{
+        AttemptId, AuthorizationDomain, BlobRef, BranchId, ConnectionEpoch, ContentDigest,
+        ConversationId, EffectLifecycleState, LogicalCallId, ModuleId, PromptCacheRoutingKey,
+        PromptPrefixFingerprint, ProviderAccountAffinity, ProviderCallId, ProviderItemId, RunId,
+        SessionId, TurnId,
+    },
+    memory::InjectionReceipt,
+    tool::{ToolDescriptor, ToolOutput},
+};
 
 /// Entity responsible for executing a tool call (RFC-0001 §4.4 Slot 1, R10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

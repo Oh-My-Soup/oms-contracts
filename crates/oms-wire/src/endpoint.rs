@@ -16,19 +16,27 @@
 //!   synthesizes **exactly one** local terminal outcome for every open stream without
 //!   requiring peer cooperation or `Fault` delivery.
 
-use crate::error::WireError;
-use crate::framing::{data_charge_bytes, read_frame, write_frame};
-use crate::limits::{EndpointRole, WireDeadlines, WireLimits};
-use crate::proto::{
-    self, envelope::Body, Envelope, HandshakeInfo, WireFaultCode, WireHostOpKind,
-    WireNonExecutionProof,
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
+
 use oms_contracts::{ConnectionEpoch, RPC_PROTOCOL_WIRE_VERSION};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{Notify, mpsc, oneshot, watch},
+};
+
+use crate::{
+    error::WireError,
+    framing::{data_charge_bytes, read_frame, write_frame},
+    limits::{EndpointRole, WireDeadlines, WireLimits},
+    proto::{
+        self, Envelope, HandshakeInfo, WireFaultCode, WireHostOpKind, WireNonExecutionProof,
+        envelope::Body,
+    },
+};
 
 /// Result yielded by [`InvocationHandle::next_event`].
 #[derive(Debug)]
@@ -557,13 +565,10 @@ impl RpcEndpoint {
             open.initial_window_bytes
                 .min(self.inner.limits.initial_stream_window_bytes)
         }
-        .min(
-            u32::try_from(self.inner.limits.max_outstanding_bytes).unwrap_or(u32::MAX),
-        );
+        .min(u32::try_from(self.inner.limits.max_outstanding_bytes).unwrap_or(u32::MAX));
         open.initial_window_bytes = effective_window;
 
-        let (data_tx, data_rx) =
-            mpsc::channel(self.inner.limits.stream_rx_queue_capacity.max(1));
+        let (data_tx, data_rx) = mpsc::channel(self.inner.limits.stream_rx_queue_capacity.max(1));
         let (terminal_tx, terminal_rx) = oneshot::channel();
         let (cancel_result_tx, _) = watch::channel(None);
         let cancel_result_tx = Arc::new(cancel_result_tx);
@@ -648,8 +653,10 @@ impl RpcEndpoint {
 
 impl Drop for RpcEndpoint {
     fn drop(&mut self) {
-        self.inner
-            .teardown(WireError::ConnectionClosed("endpoint dropped".into()), false);
+        self.inner.teardown(
+            WireError::ConnectionClosed("endpoint dropped".into()),
+            false,
+        );
         if let Some(handle) = self
             .reader_task
             .lock()
@@ -790,7 +797,8 @@ impl InvocationHandle {
             if term.is_ok() {
                 if let Ok((data, charge)) = self.data_rx.try_recv() {
                     self.pending_terminal = Some(term);
-                    self.inner.release_received_bytes(self.request_id, charge, false);
+                    self.inner
+                        .release_received_bytes(self.request_id, charge, false);
                     return Some(InvocationEvent::Data(data));
                 }
             }
@@ -1413,12 +1421,11 @@ impl InboundInvocationContext {
 
         match tokio::time::timeout(self.inner.deadlines.callback_deadline, reply_rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(self
-                .inner
-                .lock_state()
-                .closed
-                .clone()
-                .unwrap_or_else(|| WireError::ConnectionClosed("callback channel closed".into()))),
+            Ok(Err(_)) => {
+                Err(self.inner.lock_state().closed.clone().unwrap_or_else(|| {
+                    WireError::ConnectionClosed("callback channel closed".into())
+                }))
+            }
             Err(_) => {
                 let err = WireError::CallbackDeadlineExceeded {
                     request_id: cb_req_id,
@@ -1621,7 +1628,10 @@ async fn run_reader_task<R>(
         let (env, _frame_bytes) = match frame_res {
             Ok(Some(pair)) => pair,
             Ok(None) => {
-                inner.teardown(WireError::ConnectionClosed("peer closed stream (EOF)".into()), false);
+                inner.teardown(
+                    WireError::ConnectionClosed("peer closed stream (EOF)".into()),
+                    false,
+                );
                 break;
             }
             Err(err) => {
@@ -1729,7 +1739,9 @@ fn dispatch_frame(
                     drop(st);
                     inner.fault_and_teardown(
                         request_id,
-                        WireError::ProtocolViolation(format!("duplicate Open for request {request_id}")),
+                        WireError::ProtocolViolation(format!(
+                            "duplicate Open for request {request_id}"
+                        )),
                     );
                     return false;
                 }
@@ -1786,7 +1798,8 @@ fn dispatch_frame(
                     request_id,
                     WireError::UnauthorizedRequestId {
                         request_id,
-                        reason: "Data frame references request_id not owned by this endpoint".into(),
+                        reason: "Data frame references request_id not owned by this endpoint"
+                            .into(),
                     },
                 );
                 return false;
@@ -2075,7 +2088,10 @@ fn dispatch_frame(
                     return false;
                 }
                 if !st.outbound_streams.contains_key(&parent_request_id) {
-                    if st.abandoned_outbound_streams.contains_key(&parent_request_id) {
+                    if st
+                        .abandoned_outbound_streams
+                        .contains_key(&parent_request_id)
+                    {
                         true
                     } else {
                         drop(st);
@@ -2195,7 +2211,10 @@ fn dispatch_frame(
                 let mut st = inner.lock_state();
                 match st.outbound_streams.remove(&request_id) {
                     Some(stream) => (Some(stream), false),
-                    None => (None, st.abandoned_outbound_streams.remove(&request_id).is_some()),
+                    None => (
+                        None,
+                        st.abandoned_outbound_streams.remove(&request_id).is_some(),
+                    ),
                 }
             };
             if let Some(mut stream) = stream_opt {

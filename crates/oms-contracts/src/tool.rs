@@ -3,13 +3,16 @@
 //! Tools return structured [`ToolOutput`] (`content_blocks`, `details_json`, `is_error`,
 //! `artifacts`) and NEVER render terminal ANSI directly.
 
-use crate::authority::{
-    ApprovalSeverity, AuthorizationBinding, CapabilitySpec, ConflictFootprint, SchedulingClass,
-    SpeculationClass,
-};
-use crate::ids::{BlobRef, BranchId, ContentDigest, LogicalCallId, SessionId, TurnId};
-use crate::turn::ContentBlock;
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    authority::{
+        ApprovalSeverity, AuthorizationBinding, CapabilitySpec, ConflictFootprint, SchedulingClass,
+        SpeculationClass,
+    },
+    ids::{BlobRef, BranchId, ContentDigest, LogicalCallId, SessionId, TurnId},
+    turn::ContentBlock,
+};
 
 /// Tool visibility / mounting mode in the session tool surface (RFC-0001 §4.4 Slot 3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1,7 +1,8 @@
 //! Typed error definitions for `oms-wire`.
 
-use crate::proto::WireFaultCode;
 use thiserror::Error;
+
+use crate::proto::WireFaultCode;
 
 /// Errors produced by Protobuf framing, security enum validation, flow control,
 /// and the multiplexed `RpcEndpoint`.
@@ -12,7 +13,9 @@ pub enum WireError {
     UnknownSecurityEnum { field: &'static str, value: i32 },
 
     /// Wire frame length prefix exceeded `max_frame_bytes` (rejected BEFORE buffer allocation).
-    #[error("frame length {frame_bytes} exceeds max_frame_bytes {max_frame_bytes} (rejected before allocation)")]
+    #[error(
+        "frame length {frame_bytes} exceeds max_frame_bytes {max_frame_bytes} (rejected before allocation)"
+    )]
     FrameTooLarge {
         frame_bytes: u32,
         max_frame_bytes: u32,
@@ -47,7 +50,9 @@ pub enum WireError {
     UnauthorizedRequestId { request_id: u64, reason: String },
 
     /// Peer violated byte-based flow-control window or `max_outstanding_bytes`.
-    #[error("flow-control violation on request {request_id}: charged {charged} bytes, remaining window {window_remaining}, outstanding {outstanding}/{max_outstanding}")]
+    #[error(
+        "flow-control violation on request {request_id}: charged {charged} bytes, remaining window {window_remaining}, outstanding {outstanding}/{max_outstanding}"
+    )]
     FlowControlViolation {
         request_id: u64,
         charged: usize,

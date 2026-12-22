@@ -4,13 +4,17 @@
 //! `PromptPlanner`; they NEVER own prompt assembly directly. Rendered contributions
 //! produce durable [`InjectionReceipt`]s frozen prior to `MayHaveDispatched`.
 
-use crate::authority::ExecutionContextScope;
-use crate::error::ContractError;
-use crate::ids::{
-    ArtifactDigest, BlobRef, BranchId, ContentDigest, IdempotencyKey, ModuleId, SessionId, TurnId,
-};
-use crate::manifest::{ModuleIdentity, TrustClass};
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    authority::ExecutionContextScope,
+    error::ContractError,
+    ids::{
+        ArtifactDigest, BlobRef, BranchId, ContentDigest, IdempotencyKey, ModuleId, SessionId,
+        TurnId,
+    },
+    manifest::{ModuleIdentity, TrustClass},
+};
 
 /// Frozen prompt regions managed deterministically by the runtime-owned `PromptPlanner`
 /// (RFC-0001 §4.4 Slot 2).
