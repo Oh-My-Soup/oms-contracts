@@ -37,7 +37,7 @@ pub struct MissingNativeCallId<'a> {
 /// Pair each tool result with its trimmed native call ID, in the order of the preceding
 /// assistant turn's calls.
 ///
-/// A result without an ID of its own gets the one that `call_id_by_logical` has for its call.
+/// A result gets the ID that `call_id_by_logical` has for its call, or else its own.
 /// Results of unknown calls come last, in their original order. Of several results with the same
 /// native ID only the first is kept.
 pub fn order_tool_results<'a, S: BuildHasher>(
@@ -48,10 +48,9 @@ pub fn order_tool_results<'a, S: BuildHasher>(
     let mut resolved: Vec<(usize, &'a str, &'a ToolResultBlock)> =
         Vec::with_capacity(results.len());
     for &result in results {
-        let native_id = result
-            .provider_call_id
-            .as_ref()
-            .or_else(|| call_id_by_logical.get(&result.logical_call_id))
+        let native_id = call_id_by_logical
+            .get(&result.logical_call_id)
+            .or(result.provider_call_id.as_ref())
             .map(|id| id.as_str().trim())
             .filter(|id| !id.is_empty())
             .ok_or(MissingNativeCallId { result })?;

@@ -6,12 +6,12 @@ use std::{collections::BTreeMap, sync::Arc};
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, BlobRef, BranchId, CanonicalMessage, CapabilityEpoch,
-    ContentDigest, ExecutionContextScope, HttpBrokerRequest, HttpBrokerResponse, JournalEntry,
-    LeaseEpoch, LogicalCallId, MiddlewareProposal, ModuleIdentity, PolicyEpoch,
-    ProjectionConstraints, PromptContribution, ProviderEvent, ProviderRequestPlan,
-    ProviderTurnResult, RelativeResourcePath, ResourceHandleId, RetentionRecord, SessionHeader,
-    SessionId, StorageFence, ToolDescriptor, ToolInvocation, ToolOutput, ToolProgressUpdate,
-    TrajectoryEvent,
+    CapabilitySpec, ConflictFootprint, ContentDigest, ExecutionContextScope, HttpBrokerRequest,
+    HttpBrokerResponse, JournalEntry, LeaseEpoch, LogicalCallId, MiddlewareProposal,
+    ModuleIdentity, PolicyEpoch, ProjectionConstraints, PromptContribution, ProviderEvent,
+    ProviderRequestPlan, ProviderTurnResult, RelativeResourcePath, ResourceHandleId,
+    RetentionRecord, SessionHeader, SessionId, StorageFence, ToolDescriptor, ToolInvocation,
+    ToolOutput, ToolProgressUpdate, TrajectoryEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -142,6 +142,92 @@ impl CancelSignal {
     }
 }
 
+/// Tells a running call when all earlier calls of its batch have ended (RFC-0001 §4.3).
+///
+/// A call that may start beside earlier ones can wait here before it does something that depends
+/// on them. Earlier calls never wait for later ones, so this cannot deadlock.
+#[derive(Debug, Clone)]
+pub struct EarlierSettled {
+    state: EarlierState,
+}
+
+#[derive(Debug, Clone)]
+enum EarlierState {
+    None,
+    Hidden,
+    Watch {
+        /// Position in the batch of the first call that has not ended.
+        first_open: watch::Receiver<usize>,
+        position: usize,
+    },
+}
+
+impl Default for EarlierSettled {
+    /// A call without earlier calls.
+    fn default() -> Self {
+        Self {
+            state: EarlierState::None,
+        }
+    }
+}
+
+impl EarlierSettled {
+    /// For the call at `position` of a batch. `first_open` holds the position of the first call
+    /// that has not ended.
+    pub fn new(first_open: watch::Receiver<usize>, position: usize) -> Self {
+        Self {
+            state: EarlierState::Watch {
+                first_open,
+                position,
+            },
+        }
+    }
+
+    /// For a tool in another process, which is not told about other calls.
+    pub fn hidden() -> Self {
+        Self {
+            state: EarlierState::Hidden,
+        }
+    }
+
+    /// Whether all earlier calls have ended. `None` if this process does not know.
+    pub fn is_settled(&self) -> Option<bool> {
+        match &self.state {
+            EarlierState::None => Some(true),
+            EarlierState::Hidden => None,
+            EarlierState::Watch {
+                first_open,
+                position,
+            } => Some(*first_open.borrow() >= *position),
+        }
+    }
+
+    /// Wait until all earlier calls have ended.
+    ///
+    /// # Errors
+    ///
+    /// Fails if this process does not know about earlier calls, or if the batch was abandoned.
+    pub async fn wait(&self) -> Result<(), SdkError> {
+        match &self.state {
+            EarlierState::None => Ok(()),
+            EarlierState::Hidden => Err(SdkError::Internal(
+                "a tool in its own process is not told about earlier calls".to_owned(),
+            )),
+            EarlierState::Watch {
+                first_open,
+                position,
+            } => first_open
+                .clone()
+                .wait_for(|open| open >= position)
+                .await
+                .map(|_| ())
+                .map_err(|_| {
+                    SdkError::Cancelled("the batch of this call was abandoned".to_owned())
+                }),
+        }
+    }
+}
+
 /// Async progress reporting sink passed inside [`ToolExecutionContext`].
 #[async_trait]
 pub trait ProgressSink: Send + Sync {
@@ -217,6 +303,8 @@ pub struct ToolExecutionContext {
     pub progress: ProgressReporter,
     /// Cooperative cancellation signal.
     pub cancel: CancelSignal,
+    /// Tells when all earlier calls of the batch have ended.
+    pub earlier_settled: EarlierSettled,
 }
 
 // ============================================================================
@@ -263,7 +351,16 @@ pub trait MemorySystem: Send + Sync {
     ) -> Result<Vec<PromptContribution>, SdkError>;
 
     /// Process an idempotent retention outbox record (`RetentionRequested -> BackendAcknowledged`).
-    async fn retain_exchange(&self, record: RetentionRecord) -> Result<(), SdkError>;
+    ///
+    /// `payload` is the canonical exchange that `record.payload_ref` names, already loaded by the
+    /// runtime. `scope` is the scope of the session that produced it, so that a later
+    /// [`Self::delete_scope`] can find the retained data.
+    async fn retain_exchange(
+        &self,
+        record: RetentionRecord,
+        payload: &[u8],
+        scope: &ExecutionContextScope,
+    ) -> Result<(), SdkError>;
 
     /// Delete/erase retained payloads for a user-requested deletion scope (overrides cache).
     async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError>;
@@ -282,6 +379,27 @@ pub trait Tool: Send + Sync {
     /// Static tool descriptor including schema, `SchedulingClass`, `ApprovalSeverity`,
     /// `SpeculationClass`, `MountMode`, and resource-scoped `required_capabilities`.
     fn descriptor(&self) -> ToolDescriptor;
+
+    /// The capabilities that a call with these `arguments` needs.
+    ///
+    /// The runtime calls it before admission and approval, so it must do no I/O and must return
+    /// an error for arguments that it cannot map to capabilities. The default is the full list
+    /// of the descriptor.
+    fn invocation_capabilities(
+        &self,
+        _arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        Ok(self.descriptor().required_capabilities)
+    }
+
+    /// The resources that a call with these `arguments` reads, writes and locks.
+    ///
+    /// The runtime runs two calls of one batch in order if they lock the same key or if one writes
+    /// what the other uses. It must do no I/O. The default is the footprint of the descriptor,
+    /// which is also what the runtime uses for a tool in another process.
+    fn invocation_footprint(&self, _arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+        self.descriptor().conflict_footprint
+    }
 
     /// Execute an authorized tool invocation using only `ctx.host_caps` for host resources.
     async fn execute(

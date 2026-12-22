@@ -39,6 +39,11 @@ pub enum SdkError {
     #[error("wire error: {0}")]
     Wire(#[from] WireError),
 
+    /// The connection to the module was torn down after the call was sent, so the outcome of the
+    /// call is unknown: it may have taken effect.
+    #[error("connection to the module was lost during the call, its outcome is unknown: {0}")]
+    ConnectionLost(WireError),
+
     /// Domain contract validation error.
     #[error("contract error: {0}")]
     Contract(#[from] ContractError),
@@ -57,7 +62,8 @@ impl SdkError {
             Self::InvalidArgument(_) | Self::Contract(_) => WireFaultCode::InvalidArgument,
             Self::Cancelled(_) => WireFaultCode::Cancelled,
             Self::TimedOut(_) => WireFaultCode::DeadlineExceeded,
-            Self::Wire(w) => w.to_fault_code(),
+            Self::Wire(error) => error.to_fault_code(),
+            Self::ConnectionLost(_) => WireFaultCode::OutcomeUnknown,
             Self::FenceConflict(_) | Self::Internal(_) => WireFaultCode::InternalError,
         }
     }

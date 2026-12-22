@@ -7,6 +7,7 @@ use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
+    decode_limits::check_repeated_fields,
     error::WireError,
     proto::{self, Envelope},
     validation::validate_envelope,
@@ -16,7 +17,8 @@ use crate::{
 /// `WindowUpdate` flow control.
 ///
 /// Minimum charge is `1` byte so empty `Data` frames cannot flood infinitely
-/// without consuming flow-control credits.
+/// without consuming flow-control credits. A stream can demand a higher minimum with
+/// `Open::min_data_charge_bytes`.
 pub fn data_charge_bytes(data: &proto::Data) -> usize {
     data.encoded_len().max(1)
 }
@@ -25,6 +27,7 @@ pub fn data_charge_bytes(data: &proto::Data) -> usize {
 ///
 /// - Returns `Ok(None)` on clean EOF at a frame boundary (0 bytes read).
 /// - Checks `frame_length <= max_frame_bytes` **BEFORE allocating** the payload buffer.
+/// - Checks the length of repeated fields before decoding them.
 /// - Fails closed via [`validate_envelope`] if any security-sensitive enum is `UNSPECIFIED` or unknown.
 pub async fn read_frame<R>(
     reader: &mut R,
@@ -71,6 +74,8 @@ where
         };
     }
 
+    // Repeated messages can be many times larger in memory than in the frame.
+    check_repeated_fields(&payload)?;
     let envelope = Envelope::decode(payload.as_slice())
         .map_err(|error| WireError::Decode(error.to_string()))?;
 

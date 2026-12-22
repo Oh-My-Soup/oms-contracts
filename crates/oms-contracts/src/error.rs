@@ -41,6 +41,14 @@ pub enum ContractError {
         actual: usize,
     },
 
+    /// A module, peer or stored record uses a version that this release cannot handle.
+    #[error("incompatible {subject} version {found}: this release supports {supported}")]
+    IncompatibleVersion {
+        subject: &'static str,
+        found: String,
+        supported: String,
+    },
+
     /// TOML deserialization or serialization failed.
     #[error("TOML manifest error: {0}")]
     TomlError(String),

@@ -9,8 +9,10 @@
 pub mod call_correlation;
 pub mod contributions;
 pub mod http_error;
+pub mod http_stream;
 pub mod instructions;
 pub mod logical_call_ids;
+pub mod model_rules;
 pub mod projection_constraints;
 pub mod projection_digest;
 pub mod replay_store;
@@ -20,6 +22,8 @@ pub mod think_tags;
 pub mod token_estimate;
 pub mod token_usage;
 pub mod tool_results;
+pub mod turn_local;
+pub mod wire_call_ids;
 
 #[cfg(test)]
 mod test_plan;
@@ -27,10 +31,14 @@ mod test_plan;
 pub use call_correlation::{
     MalformedCorrelationKind, NativeCall, NativeCallIdFault, check_native_call_ids,
 };
-pub use contributions::collect_contributions;
+pub use contributions::{
+    ResolvedContributions, UnresolvedContribution, resolve_request_contributions,
+};
 pub use http_error::{ErrorCodeField, ErrorScrub, JsonErrorFormat, parse_error_json};
+pub use http_stream::{ResponseBody, ResponseFrameError, ResponseFrames};
 pub use instructions::{join_instructions, plain_text};
 pub use logical_call_ids::{LogicalCallIdAllocator, LogicalCallIdsExhausted};
+pub use model_rules::{ModelRule, find_model_rule};
 pub use projection_constraints::ProjectionOutline;
 pub use projection_digest::compute_projection_digest;
 pub use replay_store::{
@@ -51,4 +59,8 @@ pub use token_estimate::estimate_plan_tokens;
 pub use token_usage::parse_chat_token_usage;
 pub use tool_results::{
     MissingNativeCallId, encode_tool_outcome, extract_host_call_order, order_tool_results,
+};
+pub use turn_local::turn_local_position;
+pub use wire_call_ids::{
+    WireCallIdConflict, full_history_call_ids, has_native_call_ids, native_call_ids,
 };

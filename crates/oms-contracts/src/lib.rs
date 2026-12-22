@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+pub mod authority_notice;
 pub mod error;
 pub mod frontend;
 pub mod ids;
@@ -24,6 +25,7 @@ pub mod versions;
 pub mod wit;
 
 pub use authority::*;
+pub use authority_notice::*;
 pub use error::ContractError;
 pub use frontend::*;
 pub use ids::*;

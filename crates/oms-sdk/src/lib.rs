@@ -24,9 +24,9 @@ pub use rpc_tool::{
 pub use stdio_server::{parse_connection_epoch, run_stdio_server};
 pub use terminal_text::{is_bidi_control, sanitize_terminal_text};
 pub use traits::{
-    CancelSignal, DenyAllHostCapProxy, HostCapProxy, HostFsDirEntry, HostFsListRequest,
-    HostFsListResponse, HostFsReadRequest, HostFsReadResponse, HttpBrokerStreamResponse,
-    HttpCredentialBroker, MemorySystem, Middleware, NoopProgressSink, ProgressReporter,
-    ProgressSink, Provider, SessionStore, Tool, ToolExecutionContext, TrajectoryObserver,
-    TrustedApprovalChannel,
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, HostCapProxy, HostFsDirEntry,
+    HostFsListRequest, HostFsListResponse, HostFsReadRequest, HostFsReadResponse,
+    HttpBrokerStreamResponse, HttpCredentialBroker, MemorySystem, Middleware, NoopProgressSink,
+    ProgressReporter, ProgressSink, Provider, SessionStore, Tool, ToolExecutionContext,
+    TrajectoryObserver, TrustedApprovalChannel,
 };

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, LogicalCallId, MessageRole, ProjectionConstraints,
-    ReplayAttachment, SpanRange,
+    ReplayAttachment, ReplayMode, SpanRange,
 };
 
 use crate::tool_results::host_calls;
@@ -20,6 +20,11 @@ pub struct ProjectionOutline<'a> {
     index_by_entry: HashMap<u64, usize>,
     exchanges: ExchangeGroups,
     protected: ProtectedMessages,
+    /// Signed messages of earlier requests, which may be dropped but not changed.
+    verbatim: HashSet<usize>,
+    /// Index of the first message of the open request, or the number of messages if the last request
+    /// has its final answer.
+    open_request_start: usize,
     cache_positions: BTreeSet<u32>,
 }
 
@@ -45,6 +50,8 @@ impl<'a> ProjectionOutline<'a> {
                 .collect(),
             exchanges,
             protected: ProtectedMessages::default(),
+            verbatim: HashSet::new(),
+            open_request_start: open_request_start(messages),
             cache_positions: BTreeSet::new(),
         };
 
@@ -64,23 +71,57 @@ impl<'a> ProjectionOutline<'a> {
     }
 
     /// Protect the entries that each of the `attachments` covers.
+    ///
+    /// The entries of a `SignedBlock` are the input of the request that produced it. The signed
+    /// message is the reply to them, so only that one is kept, as in
+    /// [`Self::protect_signed_reasoning`].
     pub fn protect_attachments<'b>(
         &mut self,
         attachments: impl IntoIterator<Item = &'b ReplayAttachment>,
     ) {
         for attachment in attachments {
-            self.protected
-                .add(&attachment.covered_entries, &self.index_by_entry);
+            if attachment.replay_mode == ReplayMode::SignedBlock {
+                if let Some(index) = self.reply_index(&attachment.covered_entries) {
+                    self.protect_signed_message(index);
+                }
+            } else {
+                self.protected
+                    .add(&attachment.covered_entries, &self.index_by_entry);
+            }
         }
     }
 
-    /// Protect each assistant message that has signed reasoning.
+    /// Protect each assistant message with signed reasoning in the open request. Earlier ones are
+    /// only kept from being rewritten.
     pub fn protect_signed_reasoning(&mut self) {
         for (index, message) in self.messages.iter().enumerate() {
             if message.role == MessageRole::Assistant && has_signed_reasoning(message) {
-                self.protected.indices.insert(index);
-                self.protected.push_span(message.entry_id, message.entry_id);
+                self.protect_signed_message(index);
             }
+        }
+    }
+
+    /// The assistant message that directly follows the last of the `covered_entries`.
+    fn reply_index(&self, covered_entries: &[u64]) -> Option<usize> {
+        let last_covered = *covered_entries.last()?;
+        let index = self.index_by_entry.get(&last_covered)?.checked_add(1)?;
+        let reply = self.messages.get(index)?;
+        // After a compaction the next message can be a later reply, which has another parent.
+        let is_reply = reply.role == MessageRole::Assistant
+            && reply
+                .parent_entry_id
+                .is_none_or(|parent| parent == last_covered);
+        is_reply.then_some(index)
+    }
+
+    /// A changed signed message is refused by the provider, but a finished request may be dropped
+    /// as a whole when the history is compacted.
+    fn protect_signed_message(&mut self, index: usize) {
+        if index < self.open_request_start {
+            self.verbatim.insert(index);
+        } else if let Some(message) = self.messages.get(index) {
+            self.protected.indices.insert(index);
+            self.protected.push_span(message.entry_id, message.entry_id);
         }
     }
 
@@ -173,12 +214,12 @@ impl<'a> ProjectionOutline<'a> {
         }
     }
 
-    /// Contiguous spans of messages that are not protected.
+    /// Contiguous spans of messages that may be shortened or summarized.
     fn rewrite_regions(&self) -> Vec<SpanRange> {
         let mut regions = Vec::new();
         let mut open: Option<SpanRange> = None;
         for (index, message) in self.messages.iter().enumerate() {
-            if self.protected.indices.contains(&index) {
+            if self.protected.indices.contains(&index) || self.verbatim.contains(&index) {
                 regions.extend(open.take());
             } else {
                 open = Some(SpanRange {
@@ -291,6 +332,20 @@ impl ProtectedMessages {
     }
 }
 
+/// A request starts with a user message and ends with an assistant message without host calls.
+fn open_request_start(messages: &[CanonicalMessage]) -> usize {
+    let is_closed = messages.last().is_some_and(|last| {
+        last.role == MessageRole::Assistant && host_calls(last).next().is_none()
+    });
+    if is_closed {
+        return messages.len();
+    }
+    messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::User)
+        .unwrap_or(0)
+}
+
 fn has_signed_reasoning(message: &CanonicalMessage) -> bool {
     message.content.iter().any(|block| {
         matches!(
@@ -305,7 +360,7 @@ fn has_signed_reasoning(message: &CanonicalMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use oms_contracts::{BlobRef, ContentDigest, ModuleId, ReplayMode};
+    use oms_contracts::{BlobRef, ContentDigest, ModuleId};
 
     use super::*;
     use crate::test_plan::{compatibility_key, message, text, tool_call, tool_result};
@@ -321,7 +376,7 @@ mod tests {
         ContentBlock::ToolResult(tool_result(number, native_id))
     }
 
-    fn attachment(covered_entries: Vec<u64>) -> ReplayAttachment {
+    fn attachment(covered_entries: Vec<u64>, replay_mode: ReplayMode) -> ReplayAttachment {
         ReplayAttachment {
             owner: ModuleId::new("oms/provider-test").unwrap(),
             format_version: semver::Version::new(1, 0, 0),
@@ -330,7 +385,7 @@ mod tests {
             base_projection_digest: ContentDigest::sha256_of(b"base"),
             compatibility_key: compatibility_key(),
             payload_ref: BlobRef::new("blob:1").unwrap(),
-            replay_mode: ReplayMode::SignedBlock,
+            replay_mode,
         }
     }
 
@@ -377,31 +432,86 @@ mod tests {
         );
     }
 
+    fn sign(message: &mut CanonicalMessage, signature: &str) {
+        message.content.push(ContentBlock::Reasoning {
+            text: String::new(),
+            signature: Some(signature.to_owned()),
+        });
+    }
+
+    /// Attachment as the providers build it: it covers the whole input of its request, which is
+    /// every message before the `reply`.
+    fn signed_reply(messages: &[CanonicalMessage], reply: usize) -> ReplayAttachment {
+        let input = messages[..reply].iter().map(|message| message.entry_id);
+        attachment(input.collect(), ReplayMode::SignedBlock)
+    }
+
     #[test]
-    fn attachments_and_signed_reasoning_split_the_rewrite_regions() {
+    fn signed_replies_of_the_open_request_are_protected() {
+        let messages = conversation();
+        // The replies are entries 13, 16 and 18. Only the last belongs to the open request.
+        let attachments = [3, 6, 8].map(|reply| signed_reply(&messages, reply));
+
+        let mut outline = ProjectionOutline::new(&messages);
+        outline.protect_attachments(&attachments);
+        let constraints = outline.into_constraints(&[], 0);
+        assert_eq!(
+            constraints.protected_spans,
+            [span(10, 11), span(18, 18), span(18, 19)]
+        );
+        assert_eq!(
+            constraints.permitted_rewrite_regions,
+            [span(12, 12), span(14, 15), span(17, 17)]
+        );
+    }
+
+    #[test]
+    fn a_finished_request_protects_only_the_last_message() {
         let mut messages = conversation();
-        messages.truncate(8);
-        for (index, signature) in [(3, ""), (6, "sig")] {
-            messages[index].content.push(ContentBlock::Reasoning {
-                text: String::new(),
-                signature: Some(signature.to_owned()),
-            });
+        messages.push(message(20, MessageRole::Assistant, vec![text("done")]));
+        for reply in [3, 8] {
+            sign(&mut messages[reply], "sig");
         }
-        let attachments = [attachment(vec![13, 14]), attachment(vec![13, 14])];
+        sign(&mut messages[6], "");
+        let attachments = [3, 8, 10].map(|reply| signed_reply(&messages, reply));
 
         let mut outline = ProjectionOutline::new(&messages);
         outline.protect_attachments(&attachments);
         outline.protect_signed_reasoning();
         let constraints = outline.into_constraints(&[], 0);
-        assert_eq!(
-            constraints.protected_spans,
-            [span(10, 11), span(13, 14), span(16, 16), span(17, 17)]
-        );
+        assert_eq!(constraints.protected_spans, [span(10, 11), span(20, 20)]);
         assert_eq!(
             constraints.permitted_rewrite_regions,
-            [span(12, 12), span(15, 15)]
+            [span(12, 12), span(14, 17), span(19, 19)]
         );
-        assert_eq!(constraints.cacheable_block_positions, [1]);
+    }
+
+    #[test]
+    fn a_signed_reply_that_was_compacted_away_keeps_no_other_reply() {
+        let mut messages = conversation();
+        let compacted = signed_reply(&messages, 3);
+        // Entry 13 and its results are gone, so entry 16 follows the input of entry 13.
+        messages.drain(3..6);
+        let mut outline = ProjectionOutline::new(&messages);
+        outline.protect_attachments([&compacted]);
+        assert_eq!(
+            outline.into_constraints(&[], 0).permitted_rewrite_regions,
+            [span(12, 17)]
+        );
+    }
+
+    #[test]
+    fn native_compaction_is_protected_in_every_request() {
+        let messages = conversation();
+        let compaction = attachment(vec![12, 13], ReplayMode::NativeCompaction);
+        let mut outline = ProjectionOutline::new(&messages);
+        outline.protect_attachments([&compaction, &compaction]);
+        let constraints = outline.into_constraints(&[], 0);
+        assert_eq!(
+            constraints.protected_spans,
+            [span(10, 11), span(12, 13), span(18, 19)]
+        );
+        assert_eq!(constraints.permitted_rewrite_regions, [span(14, 17)]);
     }
 
     #[test]

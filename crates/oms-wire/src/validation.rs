@@ -2,12 +2,14 @@
 //! between `oms-contracts` domain DTOs and `oms-wire::proto` messages.
 
 use oms_contracts::{
-    ApprovalSeverity, AuthorizationBinding, BranchId, CapabilitySpec, ConflictFootprint,
-    ContentBlock, LogicalCallId, MountMode, SchedulingClass, SessionId, SpeculationClass,
-    ToolArtifact, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass, TurnId,
+    ApprovalSeverity, BranchId, LogicalCallId, MAX_ARTIFACTS_PER_OUTPUT,
+    MAX_CAPABILITIES_PER_GRANT, MAX_CONTENT_BLOCKS, MAX_DIR_ENTRIES_PER_REPLY,
+    MAX_TOOLS_PER_MODULE, MountMode, SchedulingClass, SessionId, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput, TrustClass, TurnId,
 };
 
 use crate::{
+    decode_limits::{JsonBudget, check_count},
     error::WireError,
     proto::{
         self, Envelope, WireApprovalSeverity, WireFaultCode, WireHostOpKind, WireMountMode,
@@ -70,6 +72,7 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
         }
         Body::Finish(fin) => match fin.payload.as_ref() {
             Some(finish::Payload::ToolList(list)) => {
+                check_count("tools", list.tools.len(), MAX_TOOLS_PER_MODULE)?;
                 for desc in &list.tools {
                     validate_wire_tool_descriptor(desc)?;
                 }
@@ -110,7 +113,12 @@ pub fn validate_envelope(env: &Envelope) -> Result<(), WireError> {
                     WireFaultCode::Unspecified,
                 )?;
             }
-            Some(host_reply::Result::FsRead(_) | host_reply::Result::FsList(_)) => {}
+            Some(host_reply::Result::FsList(list)) => check_count(
+                "directory entries",
+                list.entries.len(),
+                MAX_DIR_ENTRIES_PER_REPLY,
+            )?,
+            Some(host_reply::Result::FsRead(_)) => {}
             None => {
                 return Err(WireError::ProtocolViolation(
                     "HostReply missing result".into(),
@@ -285,26 +293,34 @@ pub fn tool_descriptor_to_wire(desc: &ToolDescriptor) -> Result<WireToolDescript
 }
 
 pub fn tool_descriptor_from_wire(wire: &WireToolDescriptor) -> Result<ToolDescriptor, WireError> {
-    let input_schema_json = if wire.input_schema_json.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::from_str(&wire.input_schema_json)
-            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
-    };
-    let required_capabilities: Vec<CapabilitySpec> = if wire.required_capabilities_json.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_str(&wire.required_capabilities_json)
-            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
-    };
-    let conflict_footprint: Option<ConflictFootprint> = if wire.conflict_footprint_json.is_empty() {
-        None
-    } else {
-        Some(
-            serde_json::from_str(&wire.conflict_footprint_json)
-                .map_err(|error| WireError::PayloadConversion(error.to_string()))?,
-        )
-    };
+    decode_tool_descriptor(wire, &mut JsonBudget::new())
+}
+
+/// Convert all descriptors of a `tool.list` reply. They share one limit on the decoded size.
+pub fn tool_list_from_wire(
+    list: &proto::ToolListResponse,
+) -> Result<Vec<ToolDescriptor>, WireError> {
+    let mut budget = JsonBudget::new();
+    list.tools
+        .iter()
+        .map(|wire| decode_tool_descriptor(wire, &mut budget))
+        .collect()
+}
+
+fn decode_tool_descriptor(
+    wire: &WireToolDescriptor,
+    budget: &mut JsonBudget,
+) -> Result<ToolDescriptor, WireError> {
+    let input_schema_json = budget.decode(&wire.input_schema_json)?.unwrap_or_default();
+    let required_capabilities: Vec<_> = budget
+        .decode(&wire.required_capabilities_json)?
+        .unwrap_or_default();
+    check_payload_count(
+        "required capabilities",
+        required_capabilities.len(),
+        MAX_CAPABILITIES_PER_GRANT,
+    )?;
+    let conflict_footprint = budget.decode(&wire.conflict_footprint_json)?;
 
     Ok(ToolDescriptor {
         tool_id: wire.tool_id.clone(),
@@ -351,26 +367,12 @@ pub fn tool_invocation_to_wire(inv: &ToolInvocation) -> Result<proto::ToolInvoke
 }
 
 pub fn tool_invocation_from_wire(wire: &proto::ToolInvoke) -> Result<ToolInvocation, WireError> {
-    let arguments_json = if wire.arguments_json.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::from_str(&wire.arguments_json)
-            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
-    };
-    let granted_capabilities: Vec<CapabilitySpec> = if wire.granted_capabilities_json.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_str(&wire.granted_capabilities_json)
-            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
-    };
-    let binding: Option<AuthorizationBinding> = if wire.binding_json.is_empty() {
-        None
-    } else {
-        Some(
-            serde_json::from_str(&wire.binding_json)
-                .map_err(|error| WireError::PayloadConversion(error.to_string()))?,
-        )
-    };
+    let mut budget = JsonBudget::new();
+    let arguments_json = budget.decode(&wire.arguments_json)?.unwrap_or_default();
+    let granted_capabilities = budget
+        .decode(&wire.granted_capabilities_json)?
+        .unwrap_or_default();
+    let binding = budget.decode(&wire.binding_json)?;
 
     Ok(ToolInvocation {
         logical_call_id: LogicalCallId::new(wire.logical_call_id),
@@ -388,6 +390,7 @@ pub fn tool_output_to_wire(
     logical_call_id: LogicalCallId,
     output: &ToolOutput,
 ) -> Result<proto::ToolResult, WireError> {
+    check_output_counts(output)?;
     let content_blocks_json = serde_json::to_string(&output.content_blocks)
         .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
     let details_json = serde_json::to_string(&output.details_json)
@@ -405,31 +408,40 @@ pub fn tool_output_to_wire(
 }
 
 pub fn tool_output_from_wire(wire: &proto::ToolResult) -> Result<ToolOutput, WireError> {
-    let content_blocks: Vec<ContentBlock> = if wire.content_blocks_json.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_str(&wire.content_blocks_json)
-            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
-    };
-    let details_json: serde_json::Value = if wire.details_json.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::from_str(&wire.details_json)
-            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
-    };
-    let artifacts: Vec<ToolArtifact> = if wire.artifacts_json.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_str(&wire.artifacts_json)
-            .map_err(|error| WireError::PayloadConversion(error.to_string()))?
-    };
-
-    Ok(ToolOutput {
-        content_blocks,
-        details_json,
+    let mut budget = JsonBudget::new();
+    let output = ToolOutput {
+        content_blocks: budget
+            .decode(&wire.content_blocks_json)?
+            .unwrap_or_default(),
+        details_json: budget.decode(&wire.details_json)?.unwrap_or_default(),
         is_error: wire.is_error,
-        artifacts,
-    })
+        artifacts: budget.decode(&wire.artifacts_json)?.unwrap_or_default(),
+    };
+    check_output_counts(&output)?;
+    Ok(output)
+}
+
+fn check_output_counts(output: &ToolOutput) -> Result<(), WireError> {
+    check_payload_count(
+        "content blocks",
+        output.content_blocks.len(),
+        MAX_CONTENT_BLOCKS,
+    )?;
+    check_payload_count(
+        "artifacts",
+        output.artifacts.len(),
+        MAX_ARTIFACTS_PER_OUTPUT,
+    )
+}
+
+/// Like `check_count`, for a list in a JSON payload. It fails the call and not the connection.
+fn check_payload_count(name: &'static str, count: usize, max: usize) -> Result<(), WireError> {
+    if count > max {
+        return Err(WireError::PayloadConversion(format!(
+            "payload carries {count} {name}, the limit is {max}"
+        )));
+    }
+    Ok(())
 }
 
 /// Build a canonical `Open` frame for `"tool.list"`.
@@ -437,6 +449,7 @@ pub fn open_tool_list(initial_window_bytes: u32) -> proto::Open {
     proto::Open {
         method: "tool.list".to_owned(),
         initial_window_bytes,
+        min_data_charge_bytes: 0,
         payload: Some(open::Payload::ToolList(proto::ToolList {})),
     }
 }
@@ -449,6 +462,7 @@ pub fn open_tool_invoke(
     Ok(proto::Open {
         method: "tool.invoke".to_owned(),
         initial_window_bytes,
+        min_data_charge_bytes: 0,
         payload: Some(open::Payload::ToolInvoke(tool_invocation_to_wire(inv)?)),
     })
 }

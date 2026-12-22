@@ -1,12 +1,12 @@
 [package]
 name = "oms-conformance"
-description = "Conformance tests for the OMS contracts, wire protocol and SDK"
+description = "Conformance checks for OMS modules, and the tests of the contracts, wire protocol and SDK"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[dev-dependencies]
+[dependencies]
 oms-contracts.workspace = true
 oms-wire.workspace = true
 oms-sdk.workspace = true
@@ -14,7 +14,11 @@ async-trait.workspace = true
 prost.workspace = true
 semver.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

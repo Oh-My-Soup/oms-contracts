@@ -8,6 +8,8 @@
 //! - `ExecutionOwner` (`Host` vs `Provider`)
 //! - Durable `ReplayAttachment` vs ephemeral `Continuation` vs `ProjectionConstraints`.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -192,6 +194,11 @@ pub struct Continuation {
     #[serde(default)]
     pub acknowledged_input: Vec<u64>,
     pub projection_digest: ContentDigest,
+    /// Injection IDs of the prompt contributions that the continued response chain contains,
+    /// without system instructions, which each request repeats. `None` in a continuation from an
+    /// older version: what the server has is unknown, so the full history is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_injection_ids: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix_ms: Option<u64>,
 }
@@ -205,16 +212,27 @@ pub struct SpanRange {
 
 /// Provider-supplied constraints governing projection, caching, and compaction
 /// without hardcoding provider rules inside `oms-kernel` (RFC-0001 §4.4 Slot 1).
+///
+/// Spans and groups name canonical entries by `CanonicalMessage::entry_id`, and spans include both
+/// ends. For compaction an entry is in one of three classes:
+///
+/// 1. In `protected_spans`: it stays as it is.
+/// 2. In `permitted_rewrite_regions`: it may be shortened or summarized.
+/// 3. In neither: it is kept word for word, or dropped as a whole when the middle of the history
+///    is summarized.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionConstraints {
+    /// Entries that must stay as they are.
     #[serde(default)]
     pub protected_spans: Vec<SpanRange>,
+    /// Entries that must be kept or dropped together, for example a tool call and its results.
     #[serde(default)]
     pub atomic_exchange_groups: Vec<Vec<u64>>,
     #[serde(default)]
     pub cacheable_block_positions: Vec<u32>,
     #[serde(default)]
     pub warm_prefix_boundaries: Vec<u32>,
+    /// Entries that may be shortened or summarized.
     #[serde(default)]
     pub permitted_rewrite_regions: Vec<SpanRange>,
     #[serde(default)]

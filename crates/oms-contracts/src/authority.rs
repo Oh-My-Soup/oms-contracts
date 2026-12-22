@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ids::{
         ArtifactDigest, BranchId, CapabilityEpoch, ContentDigest, LeaseEpoch, LogicalCallId,
-        PolicyEpoch, RelativeResourcePath, ResourceHandleId, SecretHandleId, SessionId,
+        PolicyEpoch, ProviderAccountAffinity, RelativeResourcePath, ResourceHandleId,
+        SecretHandleId, SessionId,
     },
     manifest::ModuleIdentity,
 };
@@ -323,11 +324,23 @@ pub struct HttpBrokerRequest {
     /// Optional prefix (e.g. `"Bearer "`) prepended by the broker when injecting the secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_prefix: Option<String>,
+    /// Provider instance and account the credential is used for. A secret entry that is bound to
+    /// a scope refuses a request without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_scope: Option<CredentialScope>,
     pub redirect_policy: RedirectPolicy,
     pub timeout_ms: u64,
     pub lease_epoch: LeaseEpoch,
     pub policy_epoch: PolicyEpoch,
     pub capability_epoch: CapabilityEpoch,
+}
+
+/// Provider instance and account that a brokered request acts for (RFC-0001 §4.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialScope {
+    /// Module id of the provider instance, e.g. `oms/provider-openai`.
+    pub provider_instance: String,
+    pub account: ProviderAccountAffinity,
 }
 
 /// Response returned by the Host HTTP/Credential Broker.

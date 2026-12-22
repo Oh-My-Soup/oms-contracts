@@ -64,6 +64,10 @@ enum WireFaultCode {
   WIRE_FAULT_CODE_INVALID_ARGUMENT = 13;
   WIRE_FAULT_CODE_NOT_FOUND = 14;
   WIRE_FAULT_CODE_CANCELLED = 15;
+  // The call started, but its result cannot be delivered: it could not be sent, or the handler
+  // stopped without one. The call may have taken effect. Only sent to peers with wire protocol
+  // version 2 or later, because older ones refuse an unknown code.
+  WIRE_FAULT_CODE_OUTCOME_UNKNOWN = 16;
 }
 
 enum WireHostOpKind {
@@ -118,6 +122,9 @@ message HandshakeInfo {
   uint32 max_concurrent_invocations = 9;
   uint32 max_concurrent_callbacks = 10;
   uint32 max_callback_depth = 11;
+  // Newest wire protocol version of the sender. `wire_protocol_version` is the oldest one it
+  // accepts. 0 means that the sender knows only `wire_protocol_version`.
+  uint32 max_wire_protocol_version = 12;
 }
 
 message Hello {
@@ -127,6 +134,9 @@ message Hello {
 message Open {
   string method = 1;
   uint32 initial_window_bytes = 2;
+  // Smallest charge of a `Data` frame against the window (wire protocol version 2). It limits how
+  // many frames can wait on the receiver. 0 means that only the encoded size counts.
+  uint32 min_data_charge_bytes = 3;
   oneof payload {
     ToolList tool_list = 10;
     ToolInvoke tool_invoke = 11;

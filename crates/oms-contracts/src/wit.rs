@@ -32,5 +32,8 @@ pub const MAX_CONTENT_BLOCKS: usize = 256;
 /// Maximum number of artifacts returned by a single tool invocation.
 pub const MAX_ARTIFACTS_PER_OUTPUT: usize = 64;
 
+/// Maximum number of directory entries in a single brokered listing reply.
+pub const MAX_DIR_ENTRIES_PER_REPLY: usize = 16 * 1024;
+
 /// Maximum number of replay attachments attached to a single provider request plan.
 pub const MAX_REPLAY_ATTACHMENTS: usize = 128;

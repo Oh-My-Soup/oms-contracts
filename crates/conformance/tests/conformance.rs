@@ -1300,6 +1300,7 @@ async fn test_4b_r17_write_stalled_peer_triggers_write_deadline_local_teardown()
     let big_open = proto::Open {
         method: "tool.invoke".into(),
         initial_window_bytes: 1024,
+        min_data_charge_bytes: 0,
         payload: Some(open::Payload::RawPayload(vec![0xCC; 512])),
     };
     let mut h1 = endpoint.open_invocation(big_open.clone()).unwrap();
@@ -1407,6 +1408,8 @@ async fn test_4d_r17_callback_deadline_tears_down_stalled_host_call() {
     let host_limits = limits.clone();
     let host_deadlines = WireDeadlines {
         invocation_deadline: Duration::from_secs(10),
+        // The host enforces the same deadline, and here the plugin has to be first.
+        callback_deadline: Duration::from_secs(5),
         ..deadlines.clone()
     };
     let host_task = tokio::spawn(async move {
@@ -4255,7 +4258,7 @@ async fn test_10a_panicking_tool_faults_its_call_and_keeps_the_connection() {
         matches!(
             err,
             SdkError::Wire(WireError::RemoteFault {
-                code: WireFaultCode::InternalError,
+                code: WireFaultCode::OutcomeUnknown,
                 ..
             })
         ),
@@ -4366,7 +4369,7 @@ async fn test_10b_inbound_invocation_sends_exactly_one_terminal_frame() {
     assert!(matches!(
         call.wait_finish().await,
         Err(WireError::RemoteFault {
-            code: WireFaultCode::InternalError,
+            code: WireFaultCode::OutcomeUnknown,
             ..
         })
     ));
@@ -4388,7 +4391,7 @@ async fn test_10b_inbound_invocation_sends_exactly_one_terminal_frame() {
     assert!(matches!(
         result,
         Err(WireError::RemoteFault {
-            code: WireFaultCode::InternalError,
+            code: WireFaultCode::OutcomeUnknown,
             ..
         })
     ));
