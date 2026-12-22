@@ -10,7 +10,7 @@ use oms_contracts::ConnectionEpoch;
 use prost::Message;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use super::invocation::CancelOutcome;
+use super::{flow_control::ReceiveState, invocation::CancelOutcome};
 use crate::{
     error::WireError,
     limits::{EndpointRole, WireDeadlines, WireLimits},
@@ -52,10 +52,7 @@ pub(super) enum StreamEnd {
 }
 
 pub(super) struct OutboundStreamState {
-    pub(super) next_expected_seq: u64,
-    pub(super) recv_window_remaining: usize,
-    /// Smallest charge of one `Data` frame that the peer was told in `Open`.
-    pub(super) min_data_charge: usize,
+    pub(super) receive: ReceiveState,
     /// Consumed bytes that no `WindowUpdate` has returned to the peer yet.
     pub(super) unsent_credit: usize,
     pub(super) window_update_queued: bool,
@@ -95,9 +92,7 @@ impl OutboundStreamState {
     /// Keep only what is needed to check the frames that the peer still sends for this stream.
     pub(super) fn abandon(self) -> AbandonedStreamState {
         AbandonedStreamState {
-            next_expected_seq: self.next_expected_seq,
-            recv_window_remaining: self.recv_window_remaining,
-            min_data_charge: self.min_data_charge,
+            receive: self.receive,
             _stop_tx: self.stop_tx,
         }
     }
@@ -105,9 +100,7 @@ impl OutboundStreamState {
 
 /// A stream whose handle was dropped before the peer sent its terminal frame.
 pub(super) struct AbandonedStreamState {
-    pub(super) next_expected_seq: u64,
-    pub(super) recv_window_remaining: usize,
-    pub(super) min_data_charge: usize,
+    pub(super) receive: ReceiveState,
     _stop_tx: watch::Sender<bool>,
 }
 
@@ -162,6 +155,20 @@ impl EndpointState {
         self.closed
             .as_ref()
             .map_or(Ok(()), |reason| Err(reason.clone()))
+    }
+
+    /// Outbound streams that count against the limit. An abandoned stream still occupies a slot of
+    /// the peer, and an unread outcome still occupies memory here.
+    pub(super) fn used_outbound_slots(&self) -> usize {
+        self.outbound_streams
+            .len()
+            .saturating_add(self.abandoned_outbound_streams.len())
+            .saturating_add(self.unread_outcomes.len())
+    }
+
+    /// Give back `bytes` of the windows that [`Self::reserved_window_bytes`] counts.
+    pub(super) fn release_window(&mut self, bytes: usize) {
+        self.reserved_window_bytes = self.reserved_window_bytes.saturating_sub(bytes);
     }
 
     pub(super) fn allocate_request_id(&mut self) -> Result<u64, WireError> {

@@ -11,6 +11,7 @@
 //!   provider attachments, and all 6 slots are independently versioned (`0.x`).
 
 #![forbid(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
 
 pub mod authority;
 pub mod authority_notice;

@@ -31,6 +31,58 @@ pub(super) struct ReceiveWindow {
     pub(super) min_data_charge: u32,
 }
 
+/// What the host expects of the `Data` frames of one outbound stream.
+pub(super) struct ReceiveState {
+    pub(super) next_sequence: u64,
+    pub(super) window_remaining: usize,
+    /// Smallest charge of one `Data` frame that the peer was told in `Open`.
+    min_data_charge: usize,
+}
+
+impl ReceiveState {
+    pub(super) fn new(window: &ReceiveWindow) -> Self {
+        Self {
+            next_sequence: 0,
+            window_remaining: window.bytes as usize,
+            min_data_charge: window.min_data_charge as usize,
+        }
+    }
+
+    /// Take the charge of a `Data` frame of `size` bytes from the window, or name the rule that the
+    /// frame breaks. The outstanding bytes of the connection are only for the error.
+    fn accept(
+        &mut self,
+        request_id: u64,
+        sequence: u64,
+        size: usize,
+        (outstanding, max_outstanding): (usize, usize),
+    ) -> Result<usize, WireError> {
+        let expected = self.next_sequence;
+        let next_sequence = expected
+            .checked_add(1)
+            .filter(|_| sequence == expected)
+            .ok_or_else(|| {
+                WireError::ProtocolViolation(format!(
+                    "out-of-order Data sequence on request {request_id}: expected {expected}, got {sequence}"
+                ))
+            })?;
+        let charge = size.max(self.min_data_charge);
+        let window_remaining = self.window_remaining;
+        self.window_remaining =
+            window_remaining
+                .checked_sub(charge)
+                .ok_or(WireError::FlowControlViolation {
+                    request_id,
+                    charged: charge,
+                    window_remaining,
+                    outstanding,
+                    max_outstanding,
+                })?;
+        self.next_sequence = next_sequence;
+        Ok(charge)
+    }
+}
+
 impl EndpointState {
     /// Fail if an inbound stream has ended, was cancelled, or can never have `charge` credits.
     /// Otherwise return whether it has them now.
@@ -111,50 +163,29 @@ impl EndpointInner {
         if st.closed.is_some() {
             return Ok(());
         }
-        let outstanding = st.total_outstanding_bytes;
-        let check = |expected: u64, min_data_charge: usize, window_remaining: usize| {
-            if sequence != expected {
-                return Err(WireError::ProtocolViolation(format!(
-                    "out-of-order Data sequence on request {request_id}: expected {expected}, got {sequence}"
-                )));
-            }
-            let charge = size.max(min_data_charge);
-            if charge > window_remaining {
-                return Err(WireError::FlowControlViolation {
-                    request_id,
-                    charged: charge,
-                    window_remaining,
-                    outstanding,
-                    max_outstanding: self.limits.max_outstanding_bytes,
-                });
-            }
-            Ok(charge)
-        };
+        let outstanding = (
+            st.total_outstanding_bytes,
+            self.limits.max_outstanding_bytes,
+        );
 
         if let Some(stream) = st.outbound_streams.get_mut(&request_id) {
-            let charge = check(
-                stream.next_expected_seq,
-                stream.min_data_charge,
-                stream.recv_window_remaining,
-            )?;
-            stream.next_expected_seq += 1;
-            // Fails only while the handle is being dropped. The frame is then discarded.
+            let charge = stream
+                .receive
+                .accept(request_id, sequence, size, outstanding)?;
             if stream.data_tx.send((data, charge)).is_ok() {
-                stream.recv_window_remaining -= charge;
-                st.total_outstanding_bytes += charge;
+                st.total_outstanding_bytes = st.total_outstanding_bytes.saturating_add(charge);
                 st.peak_outstanding_bytes =
                     st.peak_outstanding_bytes.max(st.total_outstanding_bytes);
+            } else {
+                // The handle is being dropped, so nobody will read the frame and release it.
+                st.release_window(charge);
             }
             Ok(())
         } else if let Some(abandoned) = st.abandoned_outbound_streams.get_mut(&request_id) {
-            let charge = check(
-                abandoned.next_expected_seq,
-                abandoned.min_data_charge,
-                abandoned.recv_window_remaining,
-            )?;
-            abandoned.next_expected_seq += 1;
-            abandoned.recv_window_remaining -= charge;
-            // Discard in-flight Data for a dropped handle without buffering.
+            // Nobody reads the data of a dropped handle, so it is only checked.
+            abandoned
+                .receive
+                .accept(request_id, sequence, size, outstanding)?;
             Ok(())
         } else {
             Err(WireError::ProtocolViolation(format!(
@@ -174,11 +205,12 @@ impl EndpointInner {
             let st = &mut *guard;
             st.total_outstanding_bytes = st.total_outstanding_bytes.saturating_sub(charge);
             if let Some(stream) = st.outbound_streams.get_mut(&request_id) {
-                stream.recv_window_remaining += charge;
-                stream.unsent_credit += charge;
+                stream.receive.window_remaining =
+                    stream.receive.window_remaining.saturating_add(charge);
+                stream.unsent_credit = stream.unsent_credit.saturating_add(charge);
                 !std::mem::replace(&mut stream.window_update_queued, true)
             } else {
-                st.reserved_window_bytes = st.reserved_window_bytes.saturating_sub(charge);
+                st.release_window(charge);
                 false
             }
         };
@@ -281,8 +313,10 @@ impl EndpointInner {
                     continue;
                 }
                 if let Some(stream) = st.inbound_streams.get_mut(&request_id) {
-                    stream.send_window_available -= charge;
-                    stream.pending_data_in_queue += 1;
+                    // `has_send_credit` has just found enough of it.
+                    stream.send_window_available =
+                        stream.send_window_available.saturating_sub(charge);
+                    stream.pending_data_in_queue = stream.pending_data_in_queue.saturating_add(1);
                 }
                 permit.send(env);
                 return Ok(());

@@ -7,6 +7,7 @@ use oms_contracts::{
     MAX_TOOLS_PER_MODULE, MountMode, SchedulingClass, SessionId, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput, TrustClass, TurnId,
 };
+use serde::Serialize;
 
 use crate::{
     decode_limits::{JsonBudget, check_count},
@@ -268,14 +269,15 @@ pub fn mount_mode_from_wire(raw: i32) -> Result<MountMode, WireError> {
     }
 }
 
+fn to_json(value: &impl Serialize) -> Result<String, WireError> {
+    serde_json::to_string(value).map_err(|error| WireError::PayloadConversion(error.to_string()))
+}
+
 pub fn tool_descriptor_to_wire(desc: &ToolDescriptor) -> Result<WireToolDescriptor, WireError> {
-    let input_schema_json = serde_json::to_string(&desc.input_schema_json)
-        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
-    let required_capabilities_json = serde_json::to_string(&desc.required_capabilities)
-        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
+    let input_schema_json = to_json(&desc.input_schema_json)?;
+    let required_capabilities_json = to_json(&desc.required_capabilities)?;
     let conflict_footprint_json = match &desc.conflict_footprint {
-        Some(fp) => serde_json::to_string(fp)
-            .map_err(|error| WireError::PayloadConversion(error.to_string()))?,
+        Some(fp) => to_json(fp)?,
         None => String::new(),
     };
 
@@ -336,17 +338,14 @@ fn decode_tool_descriptor(
 }
 
 pub fn tool_invocation_to_wire(inv: &ToolInvocation) -> Result<proto::ToolInvoke, WireError> {
-    let arguments_json = serde_json::to_string(&inv.arguments_json)
-        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
-    let granted_capabilities_json = serde_json::to_string(&inv.granted_capabilities)
-        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
+    let arguments_json = to_json(&inv.arguments_json)?;
+    let granted_capabilities_json = to_json(&inv.granted_capabilities)?;
     let (lease_epoch, policy_epoch, capability_epoch, binding_json) = match &inv.binding {
         Some(binding) => (
             binding.lease_epoch.as_u64(),
             binding.policy_epoch.as_u64(),
             binding.capability_epoch.as_u64(),
-            serde_json::to_string(binding)
-                .map_err(|error| WireError::PayloadConversion(error.to_string()))?,
+            to_json(binding)?,
         ),
         None => (0, 0, 0, String::new()),
     };
@@ -391,12 +390,9 @@ pub fn tool_output_to_wire(
     output: &ToolOutput,
 ) -> Result<proto::ToolResult, WireError> {
     check_output_counts(output)?;
-    let content_blocks_json = serde_json::to_string(&output.content_blocks)
-        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
-    let details_json = serde_json::to_string(&output.details_json)
-        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
-    let artifacts_json = serde_json::to_string(&output.artifacts)
-        .map_err(|error| WireError::PayloadConversion(error.to_string()))?;
+    let content_blocks_json = to_json(&output.content_blocks)?;
+    let details_json = to_json(&output.details_json)?;
+    let artifacts_json = to_json(&output.artifacts)?;
 
     Ok(proto::ToolResult {
         logical_call_id: logical_call_id.as_u64(),

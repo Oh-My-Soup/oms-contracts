@@ -3,6 +3,7 @@
 //! ready-to-use `RpcToolServer` / `RpcToolClient` adapters (RFC-0001 §4.1–§4.4).
 
 #![forbid(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
 
 pub mod clock;
 pub mod contribution_resolver;

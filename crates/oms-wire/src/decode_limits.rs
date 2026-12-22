@@ -147,7 +147,7 @@ fn decoded_json_bytes(text: &str) -> Result<usize, WireError> {
         match byte {
             b'"' => in_string = true,
             b'{' | b'[' => {
-                depth += 1;
+                depth = depth.saturating_add(1);
                 if depth > MAX_JSON_DEPTH {
                     return Err(WireError::PayloadConversion(format!(
                         "JSON payload is nested deeper than {MAX_JSON_DEPTH} levels"

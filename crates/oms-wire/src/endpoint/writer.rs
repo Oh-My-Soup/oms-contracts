@@ -122,7 +122,7 @@ fn prepare_frame(
             }
             let next = sequences.entry(request_id).or_insert(0);
             frame.sequence = *next;
-            *next += 1;
+            *next = next.saturating_add(1);
         }
         Some(Body::Finish(_) | Body::Fault(proto::Fault { fatal: false, .. })) => {
             frame.sequence = sequences.remove(&request_id).unwrap_or(0);

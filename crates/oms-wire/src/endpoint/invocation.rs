@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::{
     RpcEndpoint,
     deadlines::spawn_invocation_watchdog,
+    flow_control::ReceiveState,
     state::{EndpointInner, OutboundStreamState, StreamEnd, resolve_cancel_result},
 };
 use crate::{
@@ -60,12 +61,7 @@ impl RpcEndpoint {
             let mut guard = inner.lock_state();
             let st = &mut *guard;
             st.check_open()?;
-            // An abandoned stream still occupies a slot of the peer, and an unread outcome still
-            // occupies memory here.
-            let used_slots = st.outbound_streams.len()
-                + st.abandoned_outbound_streams.len()
-                + st.unread_outcomes.len();
-            if used_slots >= inner.limits.max_concurrent_invocations {
+            if st.used_outbound_slots() >= inner.limits.max_concurrent_invocations {
                 return Err(WireError::ConcurrencyLimitExceeded {
                     kind: "outbound_invocations",
                     max: inner.limits.max_concurrent_invocations,
@@ -77,15 +73,13 @@ impl RpcEndpoint {
             open.min_data_charge_bytes = window.min_data_charge;
             let open_env = inner.envelope(request_id, 0, Body::Open(open));
             if let Err(error) = inner.check_outbound(&open_env) {
-                st.reserved_window_bytes -= window.bytes as usize;
+                st.release_window(window.bytes as usize);
                 return Err(error);
             }
             st.outbound_streams.insert(
                 request_id,
                 OutboundStreamState {
-                    next_expected_seq: 0,
-                    recv_window_remaining: window.bytes as usize,
-                    min_data_charge: window.min_data_charge as usize,
+                    receive: ReceiveState::new(&window),
                     unsent_credit: 0,
                     window_update_queued: false,
                     data_tx,
@@ -263,9 +257,7 @@ impl Drop for InvocationHandle {
             if let Some(stream) = st.outbound_streams.remove(&self.request_id) {
                 // Also starts the cancel deadline of the watchdog.
                 let first_cancel = stream.cancel();
-                st.reserved_window_bytes = st
-                    .reserved_window_bytes
-                    .saturating_sub(stream.recv_window_remaining);
+                st.release_window(stream.receive.window_remaining);
                 resolve_cancel_result(
                     &stream.cancel_result_tx,
                     Ok(CancelOutcome::StreamAlreadyTerminated),

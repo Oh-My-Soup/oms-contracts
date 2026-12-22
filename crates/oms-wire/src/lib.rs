@@ -3,6 +3,7 @@
 //! (RFC-0001 §4.2, R17, B5).
 
 #![forbid(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
 
 /// Generated Protobuf types from `proto/oms_rpc_v1.proto`.
 pub mod proto {

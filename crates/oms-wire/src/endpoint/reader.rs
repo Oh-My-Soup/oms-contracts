@@ -279,20 +279,18 @@ fn end_outbound_stream(
         }
         // Remove the stream so a second Finish/Fault can NEVER be accepted!
         if let Some(stream) = st.outbound_streams.remove(&request_id) {
-            if let Err(err) = check_sequence(stream.next_expected_seq) {
+            if let Err(err) = check_sequence(stream.receive.next_sequence) {
                 // Teardown ends this stream like all others.
                 st.outbound_streams.insert(request_id, stream);
                 return Err(err);
             }
             // Bytes that the caller has not read yet stay reserved until it does.
-            st.reserved_window_bytes = st
-                .reserved_window_bytes
-                .saturating_sub(stream.recv_window_remaining);
+            st.release_window(stream.receive.window_remaining);
             st.unread_outcomes.insert(request_id);
             stream
         } else if let Some(abandoned) = st.abandoned_outbound_streams.remove(&request_id) {
             // The caller has dropped its handle, so there is nobody to tell.
-            return check_sequence(abandoned.next_expected_seq);
+            return check_sequence(abandoned.receive.next_sequence);
         } else {
             return Err(WireError::ProtocolViolation(format!(
                 "{frame} received for unknown or already-terminated request {request_id}"

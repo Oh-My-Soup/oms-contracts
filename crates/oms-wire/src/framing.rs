@@ -3,6 +3,8 @@
 //! Enforces `frame_length <= max_frame_bytes` **BEFORE allocating** any payload buffer,
 //! and validates all security-sensitive enums fail-closed upon decoding.
 
+use std::io;
+
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -12,6 +14,8 @@ use crate::{
     proto::{self, Envelope},
     validation::validate_envelope,
 };
+
+const LENGTH_PREFIX_BYTES: usize = 4;
 
 /// Compute the deterministic byte charge for a `Data` frame used by byte-based
 /// `WindowUpdate` flow control.
@@ -36,21 +40,15 @@ pub async fn read_frame<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut len_buf = [0u8; 4];
-    let first = match reader.read(&mut len_buf[..1]).await {
-        Ok(0) => return Ok(None), // Clean EOF at frame boundary.
-        Ok(n) => n,
-        Err(error) => return Err(WireError::Io(error.to_string())),
-    };
-    debug_assert_eq!(first, 1);
-
-    if let Err(error) = reader.read_exact(&mut len_buf[1..]).await {
-        return if error.kind() == std::io::ErrorKind::UnexpectedEof {
-            Err(WireError::UnexpectedEof)
-        } else {
-            Err(WireError::Io(error.to_string()))
-        };
+    let mut len_buf = [0u8; LENGTH_PREFIX_BYTES];
+    let first = reader.read(&mut len_buf[..1]).await.map_err(io_error)?;
+    if first == 0 {
+        return Ok(None); // Clean EOF at frame boundary.
     }
+    reader
+        .read_exact(&mut len_buf[1..])
+        .await
+        .map_err(mid_frame_error)?;
 
     let frame_len = u32::from_be_bytes(len_buf);
     if frame_len == 0 {
@@ -66,13 +64,10 @@ where
     }
 
     let mut payload = vec![0u8; frame_len as usize];
-    if let Err(error) = reader.read_exact(&mut payload).await {
-        return if error.kind() == std::io::ErrorKind::UnexpectedEof {
-            Err(WireError::UnexpectedEof)
-        } else {
-            Err(WireError::Io(error.to_string()))
-        };
-    }
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(mid_frame_error)?;
 
     // Repeated messages can be many times larger in memory than in the frame.
     check_repeated_fields(&payload)?;
@@ -114,21 +109,14 @@ where
         });
     }
 
-    let mut buf = Vec::with_capacity(4 + encoded_len);
+    let mut buf = Vec::with_capacity(LENGTH_PREFIX_BYTES.saturating_add(encoded_len));
     buf.extend_from_slice(&frame_len.to_be_bytes());
     envelope
         .encode(&mut buf)
         .map_err(|error| WireError::Decode(error.to_string()))?;
 
-    writer
-        .write_all(&buf)
-        .await
-        .map_err(|error| WireError::Io(error.to_string()))?;
-    writer
-        .flush()
-        .await
-        .map_err(|error| WireError::Io(error.to_string()))?;
-
+    writer.write_all(&buf).await.map_err(io_error)?;
+    writer.flush().await.map_err(io_error)?;
     Ok(encoded_len)
 }
 
@@ -144,14 +132,24 @@ where
     writer
         .write_all(&len.to_be_bytes())
         .await
-        .map_err(|error| WireError::Io(error.to_string()))?;
-    writer
-        .write_all(payload)
-        .await
-        .map_err(|error| WireError::Io(error.to_string()))?;
-    writer
-        .flush()
-        .await
-        .map_err(|error| WireError::Io(error.to_string()))?;
-    Ok(())
+        .map_err(io_error)?;
+    writer.write_all(payload).await.map_err(io_error)?;
+    writer.flush().await.map_err(io_error)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "`map_err` passes the error by value"
+)]
+fn io_error(error: io::Error) -> WireError {
+    WireError::Io(error.to_string())
+}
+
+/// The error for a read that started inside a frame.
+fn mid_frame_error(error: io::Error) -> WireError {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        WireError::UnexpectedEof
+    } else {
+        io_error(error)
+    }
 }
