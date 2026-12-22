@@ -1,11 +1,13 @@
+//! Generates the Rust types of the wire protocol from its Protobuf schema.
+
 #![forbid(unsafe_code)]
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let protoc_path = protoc_bin_vendored::protoc_bin_path()?;
-    std::env::set_var("PROTOC", &protoc_path);
-    println!("cargo:rerun-if-changed=proto/oms_rpc_v1.proto");
+const SCHEMA: &str = "proto/oms_rpc_v1.proto";
 
-    let mut config = prost_build::Config::new();
-    config.compile_protos(&["proto/oms_rpc_v1.proto"], &["proto"])?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed={SCHEMA}");
+    prost_build::Config::new()
+        .protoc_executable(protoc_bin_vendored::protoc_bin_path()?)
+        .compile_protos(&[SCHEMA], &["proto"])?;
     Ok(())
 }
