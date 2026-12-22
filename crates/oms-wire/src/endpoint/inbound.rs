@@ -11,9 +11,6 @@ use crate::{
     proto::{self, WireFaultCode, WireHostOpKind, WireNonExecutionProof, envelope::Body},
 };
 
-/// First wire protocol version whose peers know `WireFaultCode::OutcomeUnknown`.
-const OUTCOME_UNKNOWN_WIRE_VERSION: u32 = 2;
-
 /// Plugin-side handle to an incoming `Open` invocation.
 ///
 /// Supports flow-controlled streaming progress (`send_data`), cooperative cancellation
@@ -164,18 +161,11 @@ impl InboundInvocation {
 
     fn fault_envelope(&self, code: WireFaultCode, message: impl Into<String>) -> proto::Envelope {
         let inner = &self.context.inner;
-        let code = if code == WireFaultCode::OutcomeUnknown
-            && inner.wire_version < OUTCOME_UNKNOWN_WIRE_VERSION
-        {
-            WireFaultCode::InternalError
-        } else {
-            code
-        };
         inner.envelope(
             self.request_id(),
             0,
             Body::Fault(proto::Fault {
-                code: code as i32,
+                code: inner.known_fault_code(code) as i32,
                 message: inner.bounded_text(message),
                 fatal: false,
             }),

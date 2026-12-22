@@ -416,6 +416,48 @@ async fn an_old_host_gets_only_fault_codes_that_it_knows() {
     pair.assert_serves_calls().await;
 }
 
+/// A plugin with wire protocol version 1 refuses an unknown code and ends the connection.
+#[tokio::test]
+async fn an_old_plugin_gets_only_fault_codes_that_it_knows() {
+    for (info, expected) in [
+        (old_handshake(), WireFaultCode::InternalError),
+        (
+            handshake(&WireLimits::default()),
+            WireFaultCode::OutcomeUnknown,
+        ),
+    ] {
+        let (host, mut raw) = RawPlugin::connect(info, WireDeadlines::default(), 64 * 1024).await;
+        let mut callbacks = host.take_incoming_callbacks().unwrap();
+        let _call = host.open_invocation(open_tool_list(0)).unwrap();
+        let parent_request_id = raw.receive().await.request_id;
+        let call = Body::HostCall(proto::HostCall {
+            op_kind: WireHostOpKind::FsRead as i32,
+            callback_depth: 1,
+            payload: Some(fs_read_call()),
+        });
+        raw.send(&Envelope {
+            parent_request_id,
+            ..envelope(2, 0, call)
+        })
+        .await;
+
+        let callback = callbacks.recv().await.unwrap();
+        callback
+            .reply_error(WireFaultCode::OutcomeUnknown, "the broker is gone")
+            .unwrap();
+        let reply = raw.receive().await;
+        assert!(
+            matches!(
+                &reply.body,
+                Some(Body::HostReply(proto::HostReply {
+                    result: Some(host_reply::Result::Error(error)),
+                })) if error.code == expected as i32
+            ),
+            "{reply:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_reply_that_is_too_large_becomes_an_error_reply() {
     let mut pair = Pair::with_limits(WireLimits {

@@ -80,6 +80,8 @@ impl IncomingHostCall {
     }
 
     /// Convenience helper to reply with a typed `HostCallError`.
+    ///
+    /// `OutcomeUnknown` becomes `InternalError` for a peer with wire protocol version 1.
     pub fn reply_error(
         self,
         code: WireFaultCode,
@@ -101,7 +103,7 @@ impl IncomingHostCall {
 
     fn error_envelope(&self, code: WireFaultCode, message: impl Into<String>) -> proto::Envelope {
         self.envelope(host_reply::Result::Error(proto::HostCallError {
-            code: code as i32,
+            code: self.inner.known_fault_code(code) as i32,
             message: self.inner.bounded_text(message),
         }))
     }

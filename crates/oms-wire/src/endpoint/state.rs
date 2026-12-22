@@ -14,7 +14,7 @@ use super::invocation::CancelOutcome;
 use crate::{
     error::WireError,
     limits::{EndpointRole, WireDeadlines, WireLimits},
-    proto::{self, Envelope, HandshakeInfo, envelope::Body},
+    proto::{self, Envelope, HandshakeInfo, WireFaultCode, envelope::Body},
     validation::validate_envelope,
 };
 
@@ -23,6 +23,9 @@ pub(super) const FRAME_OVERHEAD_BYTES: usize = 128;
 
 /// Largest encoded size of `Envelope::sequence`, which the writer sets after the size check.
 const MAX_SEQUENCE_BYTES: usize = 11;
+
+/// First wire protocol version whose peers know `WireFaultCode::OutcomeUnknown`.
+const OUTCOME_UNKNOWN_WIRE_VERSION: u32 = 2;
 
 pub(super) type CancelResultSlot = Option<Result<CancelOutcome, WireError>>;
 
@@ -226,6 +229,17 @@ impl EndpointInner {
             .is_some_and(|stream| !stream.is_cancelled())
     }
 
+    /// `code`, or `InternalError` in place of a code that the peer does not know. The peer would
+    /// refuse a frame with an unknown code and end the connection.
+    pub(super) fn known_fault_code(&self, code: WireFaultCode) -> WireFaultCode {
+        if code == WireFaultCode::OutcomeUnknown && self.wire_version < OUTCOME_UNKNOWN_WIRE_VERSION
+        {
+            WireFaultCode::InternalError
+        } else {
+            code
+        }
+    }
+
     pub(super) fn envelope(&self, request_id: u64, parent_request_id: u64, body: Body) -> Envelope {
         Envelope {
             connection_epoch: self.connection_epoch.as_u64(),
@@ -284,7 +298,7 @@ impl EndpointInner {
             request_id,
             0,
             Body::Fault(proto::Fault {
-                code: err.to_fault_code() as i32,
+                code: self.known_fault_code(err.to_fault_code()) as i32,
                 message: self.bounded_text(err.to_string()),
                 fatal: true,
             }),
