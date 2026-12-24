@@ -9,13 +9,18 @@ use crate::{error::ContractError, wit::MAX_MODEL_ROLE_SLUG_LEN};
 
 /// Validated, bounded lowercase ASCII slug for a custom [`ModelRole`].
 ///
-/// Accepts `1..=64` bytes matching `[a-z0-9][a-z0-9_-]*`.
+/// Accepts `1..=64` bytes matching `[a-z0-9][a-z0-9_-]*` and rejects reserved built-in
+/// [`ModelRole`] names fail-closed so [`ModelRole::Custom`] can never shadow a built-in variant
+/// (`CS-83`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct ModelRoleSlug(String);
 
 impl ModelRoleSlug {
     /// Validate and construct a bounded custom model role slug.
+    ///
+    /// Rejects built-in [`ModelRole`] names fail-closed so built-in roles always use their
+    /// dedicated enum variant.
     pub fn new(raw: impl Into<String>) -> Result<Self, ContractError> {
         let slug = raw.into();
         if slug.is_empty() {
@@ -52,6 +57,12 @@ impl ModelRoleSlug {
             return Err(ContractError::InvalidIdentifier {
                 field: "model_role",
                 reason: "must contain only lowercase ASCII letters, digits, `-`, or `_`".to_owned(),
+            });
+        }
+        if ModelRole::from_builtin_name(&slug).is_some() {
+            return Err(ContractError::InvalidIdentifier {
+                field: "model_role",
+                reason: format!("`{slug}` is a reserved built-in model role"),
             });
         }
         Ok(Self(slug))
@@ -147,29 +158,36 @@ impl ModelRole {
         Self::Autocomplete,
     ];
 
+    fn from_builtin_name(raw: &str) -> Option<Self> {
+        match raw {
+            "default" => Some(Self::Default),
+            "smol" => Some(Self::Smol),
+            "slow" => Some(Self::Slow),
+            "vision" => Some(Self::Vision),
+            "plan" => Some(Self::Plan),
+            "commit" => Some(Self::Commit),
+            "tiny" => Some(Self::Tiny),
+            "memory" => Some(Self::Memory),
+            "task" => Some(Self::Task),
+            "advisor" => Some(Self::Advisor),
+            "widget" => Some(Self::Widget),
+            "judge" => Some(Self::Judge),
+            "summary" => Some(Self::Summary),
+            "title" => Some(Self::Title),
+            "autocomplete" => Some(Self::Autocomplete),
+            _ => None,
+        }
+    }
+
     /// Parse a canonical role string into a [`ModelRole`].
     ///
     /// Built-in names always map to their dedicated enum variant; any other valid
     /// [`ModelRoleSlug`] maps to [`Self::Custom`]. Invalid strings fail closed.
     pub fn parse(raw: &str) -> Result<Self, ContractError> {
-        match raw {
-            "default" => Ok(Self::Default),
-            "smol" => Ok(Self::Smol),
-            "slow" => Ok(Self::Slow),
-            "vision" => Ok(Self::Vision),
-            "plan" => Ok(Self::Plan),
-            "commit" => Ok(Self::Commit),
-            "tiny" => Ok(Self::Tiny),
-            "memory" => Ok(Self::Memory),
-            "task" => Ok(Self::Task),
-            "advisor" => Ok(Self::Advisor),
-            "widget" => Ok(Self::Widget),
-            "judge" => Ok(Self::Judge),
-            "summary" => Ok(Self::Summary),
-            "title" => Ok(Self::Title),
-            "autocomplete" => Ok(Self::Autocomplete),
-            other => ModelRoleSlug::new(other).map(Self::Custom),
+        if let Some(builtin) = Self::from_builtin_name(raw) {
+            return Ok(builtin);
         }
+        ModelRoleSlug::new(raw).map(Self::Custom)
     }
 
     /// Borrow the canonical lowercase role identifier.
@@ -350,5 +368,22 @@ mod tests {
             assert_eq!(serde_json::from_str::<CompactionMode>(&json).unwrap(), mode);
         }
         assert!(CompactionMode::from_str("hard").is_err());
+    }
+
+    #[test]
+    fn model_role_slug_rejects_all_builtin_role_names_on_construction_and_deserialization() {
+        for role in ModelRole::BUILTIN_ROLES {
+            assert!(
+                ModelRoleSlug::new(role.as_str()).is_err(),
+                "expected ModelRoleSlug::new to reject built-in role `{}`",
+                role.as_str()
+            );
+            let encoded = serde_json::to_string(role.as_str()).unwrap();
+            assert!(
+                serde_json::from_str::<ModelRoleSlug>(&encoded).is_err(),
+                "expected ModelRoleSlug deserialization to reject built-in role `{}`",
+                role.as_str()
+            );
+        }
     }
 }

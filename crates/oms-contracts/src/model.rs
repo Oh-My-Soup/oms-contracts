@@ -9,7 +9,10 @@ mod roles;
 
 use std::{fmt, str::FromStr};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny, SeqAccess, Visitor},
+};
 
 pub use self::roles::{CompactionMode, ModelRole, ModelRoleSlug};
 use crate::{
@@ -163,8 +166,90 @@ struct RawSamplingParams {
     top_k: Option<u32>,
     #[serde(default)]
     max_output_tokens: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_stop_sequences")]
     stop_sequences: Vec<String>,
+}
+
+struct BoundedStopSequence(String);
+
+impl<'de> Deserialize<'de> for BoundedStopSequence {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StopSequenceVisitor;
+
+        impl Visitor<'_> for StopSequenceVisitor {
+            type Value = BoundedStopSequence;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    formatter,
+                    "a non-empty UTF-8 stop sequence of at most {MAX_STOP_SEQUENCE_BYTES} bytes without NUL bytes"
+                )
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                validate_stop_sequence(v).map_err(E::custom)?;
+                Ok(BoundedStopSequence(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                validate_stop_sequence(&v).map_err(E::custom)?;
+                Ok(BoundedStopSequence(v))
+            }
+        }
+
+        deserializer.deserialize_str(StopSequenceVisitor)
+    }
+}
+
+fn deserialize_bounded_stop_sequences<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StopSequencesVisitor;
+
+    impl<'de> Visitor<'de> for StopSequencesVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "a sequence of at most {MAX_STOP_SEQUENCES} stop sequences"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let initial_cap = seq.size_hint().unwrap_or(0).min(MAX_STOP_SEQUENCES);
+            let mut sequences = Vec::with_capacity(initial_cap);
+            while sequences.len() < MAX_STOP_SEQUENCES {
+                let Some(BoundedStopSequence(entry)) = seq.next_element()? else {
+                    return Ok(sequences);
+                };
+                sequences.push(entry);
+            }
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom(ContractError::SchemaLimitExceeded {
+                    field: "sampling.stop_sequences",
+                    max: MAX_STOP_SEQUENCES,
+                    actual: MAX_STOP_SEQUENCES.saturating_add(1),
+                }));
+            }
+            Ok(sequences)
+        }
+    }
+
+    deserializer.deserialize_seq(StopSequencesVisitor)
 }
 
 impl SamplingParams {
@@ -279,23 +364,23 @@ impl<'de> Deserialize<'de> for SamplingParams {
             .temperature
             .map(validate_temperature)
             .transpose()
-            .map_err(serde::de::Error::custom)?;
+            .map_err(de::Error::custom)?;
         let top_p = raw
             .top_p
             .map(validate_top_p)
             .transpose()
-            .map_err(serde::de::Error::custom)?;
+            .map_err(de::Error::custom)?;
         let top_k = raw
             .top_k
             .map(|value| validate_positive_u32("top_k", value))
             .transpose()
-            .map_err(serde::de::Error::custom)?;
+            .map_err(de::Error::custom)?;
         let max_output_tokens = raw
             .max_output_tokens
             .map(|value| validate_positive_u32("max_output_tokens", value))
             .transpose()
-            .map_err(serde::de::Error::custom)?;
-        validate_stop_sequences(&raw.stop_sequences).map_err(serde::de::Error::custom)?;
+            .map_err(de::Error::custom)?;
+        validate_stop_sequences(&raw.stop_sequences).map_err(de::Error::custom)?;
         Ok(Self {
             temperature,
             top_p,
@@ -338,6 +423,31 @@ fn validate_positive_u32(field: &'static str, value: u32) -> Result<u32, Contrac
     Ok(value)
 }
 
+fn validate_stop_sequence(sequence: &str) -> Result<(), ContractError> {
+    if sequence.is_empty() {
+        return Err(ContractError::InvalidParameter {
+            field: "stop_sequences",
+            reason: "stop sequences must not be empty".to_owned(),
+        });
+    }
+    if sequence.len() > MAX_STOP_SEQUENCE_BYTES {
+        return Err(ContractError::InvalidParameter {
+            field: "stop_sequences",
+            reason: format!(
+                "stop sequence byte length {} exceeds max {MAX_STOP_SEQUENCE_BYTES}",
+                sequence.len()
+            ),
+        });
+    }
+    if sequence.bytes().any(|byte| byte == 0) {
+        return Err(ContractError::InvalidParameter {
+            field: "stop_sequences",
+            reason: "stop sequences must not contain NUL bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_stop_sequences(sequences: &[String]) -> Result<(), ContractError> {
     if sequences.len() > MAX_STOP_SEQUENCES {
         return Err(ContractError::SchemaLimitExceeded {
@@ -347,27 +457,7 @@ fn validate_stop_sequences(sequences: &[String]) -> Result<(), ContractError> {
         });
     }
     for sequence in sequences {
-        if sequence.is_empty() {
-            return Err(ContractError::InvalidParameter {
-                field: "stop_sequences",
-                reason: "stop sequences must not be empty".to_owned(),
-            });
-        }
-        if sequence.len() > MAX_STOP_SEQUENCE_BYTES {
-            return Err(ContractError::InvalidParameter {
-                field: "stop_sequences",
-                reason: format!(
-                    "stop sequence byte length {} exceeds max {MAX_STOP_SEQUENCE_BYTES}",
-                    sequence.len()
-                ),
-            });
-        }
-        if sequence.bytes().any(|byte| byte == 0) {
-            return Err(ContractError::InvalidParameter {
-                field: "stop_sequences",
-                reason: "stop sequences must not contain NUL bytes".to_owned(),
-            });
-        }
+        validate_stop_sequence(sequence)?;
     }
     Ok(())
 }
@@ -431,11 +521,11 @@ impl ModelRequestOptions {
         self
     }
 
-    /// Returns `true` when all fields hold their default values.
-    pub fn is_default(&self) -> bool {
-        self.service_tier == ServiceTier::Default
-            && self.cache_retention == CacheRetention::Default
-            && self.sampling.as_ref().is_none_or(SamplingParams::is_empty)
+    /// Returns `true` when all fields hold their default values (`self == Self::default()`).
+    pub const fn is_default(&self) -> bool {
+        matches!(self.service_tier, ServiceTier::Default)
+            && matches!(self.cache_retention, CacheRetention::Default)
+            && self.sampling.is_none()
             && self.model_role.is_none()
     }
 
@@ -644,5 +734,188 @@ mod tests {
         let json = serde_json::to_string(&envelope).unwrap();
         let roundtripped: ProviderRequestEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtripped, envelope);
+    }
+
+    #[test]
+    fn request_envelope_roundtrips_explicit_empty_sampling_params() {
+        let plan = ProviderRequestPlan {
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            run_id: RunId::initial(),
+            turn_id: TurnId::initial(),
+            attempt_id: AttemptId::initial(),
+            model: "gpt-5.4".to_owned(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            rendered_contributions: Vec::new(),
+            replay_attachments: Vec::new(),
+            continuation: None,
+            projection_constraints: None,
+            cache_routing_key: None,
+            prefix_fingerprint: None,
+            authorization_domain: AuthorizationDomain::new("domain-main").unwrap(),
+            plan_digest: ContentDigest::sha256_of(b"plan"),
+        };
+
+        let explicit_empty = ModelRequestOptions::new()
+            .with_sampling(SamplingParams::new())
+            .unwrap();
+        assert!(!explicit_empty.is_default());
+        assert_ne!(explicit_empty, ModelRequestOptions::default());
+
+        let envelope = plan.with_options(explicit_empty);
+        let serialized = serde_json::to_value(&envelope).unwrap();
+        assert!(serialized.get("options").is_some());
+        let roundtripped: ProviderRequestEnvelope = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtripped, envelope);
+    }
+
+    #[test]
+    fn sampling_params_deserialization_bounds_stop_sequences_before_allocating() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use serde::de::{
+            DeserializeSeed, MapAccess,
+            value::{Error as DeValueError, StrDeserializer},
+        };
+
+        struct HugeSeqAccess {
+            pulled: Arc<AtomicUsize>,
+            total: usize,
+        }
+
+        impl<'de> SeqAccess<'de> for HugeSeqAccess {
+            type Error = DeValueError;
+
+            fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+            where
+                T: DeserializeSeed<'de>,
+            {
+                let pulled_index = self.pulled.fetch_add(1, Ordering::Relaxed);
+                if pulled_index >= self.total {
+                    return Ok(None);
+                }
+                seed.deserialize(StrDeserializer::<DeValueError>::new("stop"))
+                    .map(Some)
+            }
+
+            fn size_hint(&self) -> Option<usize> {
+                Some(self.total)
+            }
+        }
+
+        struct HugeSeqDeserializer {
+            pulled: Arc<AtomicUsize>,
+            total: usize,
+        }
+
+        impl<'de> Deserializer<'de> for HugeSeqDeserializer {
+            type Error = DeValueError;
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+
+            fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+            where
+                V: Visitor<'de>,
+            {
+                visitor.visit_seq(HugeSeqAccess {
+                    pulled: self.pulled,
+                    total: self.total,
+                })
+            }
+        }
+
+        struct SingleFieldMap {
+            emitted: bool,
+            pulled: Arc<AtomicUsize>,
+            total: usize,
+        }
+
+        impl<'de> MapAccess<'de> for SingleFieldMap {
+            type Error = DeValueError;
+
+            fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+            where
+                K: DeserializeSeed<'de>,
+            {
+                if self.emitted {
+                    return Ok(None);
+                }
+                self.emitted = true;
+                seed.deserialize(StrDeserializer::<DeValueError>::new("stop_sequences"))
+                    .map(Some)
+            }
+
+            fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+            where
+                V: DeserializeSeed<'de>,
+            {
+                seed.deserialize(HugeSeqDeserializer {
+                    pulled: Arc::clone(&self.pulled),
+                    total: self.total,
+                })
+            }
+        }
+
+        struct MapDeserializer {
+            pulled: Arc<AtomicUsize>,
+            total: usize,
+        }
+
+        impl<'de> Deserializer<'de> for MapDeserializer {
+            type Error = DeValueError;
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+
+            fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+            where
+                V: Visitor<'de>,
+            {
+                visitor.visit_map(SingleFieldMap {
+                    emitted: false,
+                    pulled: self.pulled,
+                    total: self.total,
+                })
+            }
+        }
+
+        // Exact boundaries (16 sequences of 256 bytes each) succeed.
+        let max_entry = "x".repeat(MAX_STOP_SEQUENCE_BYTES);
+        let at_limit = serde_json::json!({
+            "stop_sequences": vec![max_entry; MAX_STOP_SEQUENCES],
+        });
+        let decoded: SamplingParams = serde_json::from_value(at_limit).unwrap();
+        assert_eq!(decoded.stop_sequences().len(), MAX_STOP_SEQUENCES);
+
+        // Over-length single stop sequence and >16 sequences fail JSON deserialization.
+        let oversized_entry = serde_json::json!({
+            "stop_sequences": ["x".repeat(MAX_STOP_SEQUENCE_BYTES + 1)],
+        });
+        assert!(serde_json::from_value::<SamplingParams>(oversized_entry).is_err());
+
+        let too_many = serde_json::json!({
+            "stop_sequences": vec!["stop"; MAX_STOP_SEQUENCES + 1],
+        });
+        assert!(serde_json::from_value::<SamplingParams>(too_many).is_err());
+
+        // A streaming SeqAccess with 1_000_000 elements and a huge size_hint stops at element 17.
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let result = SamplingParams::deserialize(MapDeserializer {
+            pulled: Arc::clone(&pulled),
+            total: 1_000_000,
+        });
+        assert!(result.is_err());
+        assert_eq!(pulled.load(Ordering::Relaxed), MAX_STOP_SEQUENCES + 1);
     }
 }

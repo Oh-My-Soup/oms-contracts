@@ -9,6 +9,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use thiserror::Error;
 
 use crate::error::ContractError;
 
@@ -260,6 +261,64 @@ define_bounded_string_id!(
     IdempotencyKey,
     "idempotency_key"
 );
+
+/// A content-addressed `blob:sha256:<hex>` payload did not match the digest encoded in its
+/// [`BlobRef`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("digest mismatch for {blob_ref}: expected {expected}, got {}", actual.as_hex())]
+pub struct BlobDigestMismatch {
+    /// Content-addressed [`BlobRef`] whose expected digest was checked.
+    pub blob_ref: BlobRef,
+    /// Expected suffix following [`BlobRef::SHA256_PREFIX`] (kept raw so malformed suffixes
+    /// surface accurately on fail-closed rejection).
+    pub expected: String,
+    /// Computed SHA-256 digest of the observed payload bytes.
+    pub actual: ContentDigest,
+}
+
+impl BlobRef {
+    /// Canonical prefix for SHA-256 content-addressed blob references (`"blob:sha256:"`).
+    pub const SHA256_PREFIX: &str = "blob:sha256:";
+
+    /// Build the canonical content-addressed `blob:sha256:<hex>` reference for `digest`.
+    pub fn from_sha256_digest(digest: &ContentDigest) -> Self {
+        Self(format!("{}{}", Self::SHA256_PREFIX, digest.as_hex()))
+    }
+
+    /// Parse and validate the [`ContentDigest`] carried by a `blob:sha256:<hex>` reference.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when this reference does not carry the `blob:sha256:` prefix;
+    /// - `Ok(Some(digest))` when it carries a valid 64-character lowercase SHA-256 digest;
+    /// - `Err(ContractError::InvalidDigest(_))` when it starts with `blob:sha256:` but has a
+    ///   malformed digest suffix (fail-closed, `CS-34`).
+    pub fn sha256_digest(&self) -> Result<Option<ContentDigest>, ContractError> {
+        let Some(hex) = self.0.strip_prefix(Self::SHA256_PREFIX) else {
+            return Ok(None);
+        };
+        ContentDigest::from_hex(hex).map(Some)
+    }
+
+    /// Verify `bytes` against this reference whenever it carries the `blob:sha256:` prefix.
+    ///
+    /// Non-SHA-256 references return `Ok(())`. References beginning with `blob:sha256:` compute
+    /// `ContentDigest::sha256_of(bytes)` and fail closed with [`BlobDigestMismatch`] when the
+    /// suffix is malformed or does not match the computed digest.
+    pub fn verify_sha256_bytes(&self, bytes: &[u8]) -> Result<(), BlobDigestMismatch> {
+        let Some(expected) = self.0.strip_prefix(Self::SHA256_PREFIX) else {
+            return Ok(());
+        };
+        let actual = ContentDigest::sha256_of(bytes);
+        if actual.as_hex() != expected {
+            return Err(BlobDigestMismatch {
+                blob_ref: self.clone(),
+                expected: expected.to_owned(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Validate and normalize a 64-character lowercase SHA-256 hex digest.
 fn validate_sha256_hex(hex: &str) -> Result<String, ContractError> {
@@ -539,5 +598,34 @@ mod tests {
             );
         }
         assert!(RelativeResourcePath::parse(".hidden/a.b.txt").is_ok());
+    }
+
+    #[test]
+    fn blob_ref_sha256_helpers_roundtrip_and_fail_closed_on_tampered_or_malformed_digests() {
+        let digest = ContentDigest::sha256_of(b"immutable-payload");
+        let blob_ref = BlobRef::from_sha256_digest(&digest);
+        assert_eq!(
+            blob_ref.as_str(),
+            format!("{}{}", BlobRef::SHA256_PREFIX, digest.as_hex())
+        );
+        assert_eq!(blob_ref.sha256_digest(), Ok(Some(digest.clone())));
+        assert_eq!(blob_ref.verify_sha256_bytes(b"immutable-payload"), Ok(()));
+
+        let tampered = blob_ref.verify_sha256_bytes(b"tampered").unwrap_err();
+        assert_eq!(tampered.blob_ref, blob_ref);
+        assert_eq!(tampered.expected, digest.as_hex());
+        assert_eq!(tampered.actual, ContentDigest::sha256_of(b"tampered"));
+
+        let opaque = BlobRef::new("blob:opaque").unwrap();
+        assert_eq!(opaque.sha256_digest(), Ok(None));
+        assert_eq!(opaque.verify_sha256_bytes(b"anything"), Ok(()));
+
+        let malformed = BlobRef::new("blob:sha256:not-a-valid-hex").unwrap();
+        assert!(matches!(
+            malformed.sha256_digest(),
+            Err(ContractError::InvalidDigest(_))
+        ));
+        let malformed_err = malformed.verify_sha256_bytes(b"anything").unwrap_err();
+        assert_eq!(malformed_err.expected, "not-a-valid-hex");
     }
 }
