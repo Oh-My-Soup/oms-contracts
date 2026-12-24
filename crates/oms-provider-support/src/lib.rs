@@ -12,10 +12,12 @@ pub mod http_error;
 pub mod http_stream;
 pub mod instructions;
 pub mod logical_call_ids;
+pub mod media;
 pub mod model_rules;
 pub mod projection_constraints;
 pub mod projection_digest;
 pub mod replay_store;
+pub mod retry;
 pub mod scrub;
 pub mod sse;
 pub mod think_tags;
@@ -38,12 +40,29 @@ pub use http_error::{ErrorCodeField, ErrorScrub, JsonErrorFormat, parse_error_js
 pub use http_stream::{ResponseBody, ResponseFrameError, ResponseFrames};
 pub use instructions::{join_instructions, plain_text};
 pub use logical_call_ids::{LogicalCallIdAllocator, LogicalCallIdsExhausted};
+pub use media::{
+    ALLOWED_IMAGE_MIME_TYPES, AllowedImageMime, EncodedImageBlock, ImageDetail, ImageEncodeError,
+    ImagePayloadResolver, InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, encode_base64,
+    encode_image_data_uri, resolve_and_encode_image_ref, resolve_and_encode_image_ref_with_limit,
+    validate_image_media_type,
+};
 pub use model_rules::{ModelRule, find_model_rule};
 pub use projection_constraints::ProjectionOutline;
 pub use projection_digest::compute_projection_digest;
 pub use replay_store::{
     InMemoryReplayPayloadStore, ReplayDigestMismatch, ReplayPayloadStore, load_verified_payload,
     store_verified_payload,
+};
+pub use retry::{
+    DEFAULT_BASE_DELAY, DEFAULT_EMPTY_COMPLETION_RETRIES, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_DELAY,
+    DEFAULT_MAX_TOTAL_WAIT, EmptyCompletionRetryDecision, EmptyCompletionSkipReason,
+    HARD_MAX_ATTEMPTS, HARD_MAX_BASE_DELAY, HARD_MAX_DELAY, HARD_MAX_EMPTY_COMPLETION_RETRIES,
+    HARD_MAX_TOTAL_WAIT, PreDeltaAttemptOutcome, PreDeltaRetryError, PreDeltaRetryHooks,
+    RetryAttemptEvent, RetryKind, RetryPolicy, RetryableHttpOutcome, classify_http_response,
+    classify_retryable_status, compute_backoff_delay, evaluate_empty_completion_retry,
+    execute_pre_delta_with_retry, execute_pre_delta_with_retry_hooks,
+    has_visible_assistant_content, is_retryable_http_status, parse_retry_after,
+    parse_retry_after_headers, parse_retry_after_ms,
 };
 pub use scrub::{
     REDACTED_CREDENTIAL, scrub_error_label, scrub_error_message, scrub_raw_body_excerpt,
