@@ -449,16 +449,116 @@ fn wall_of_text_loop_and_mid_delta_runaway_are_caught_with_bounded_buffers() {
     assert!(hit.repeat_count >= 3);
     assert!(detector.buffered_bytes() <= 64 * 1024);
 
+    let loop_unit = "repeating exact unit here! ";
+    let mut distinct_suffix = String::new();
+    let nouns = [
+        "scheduler",
+        "transport",
+        "tokenizer",
+        "checkpoint",
+        "compactor",
+        "validator",
+        "reconciler",
+        "journal",
+        "manifest",
+        "dispatcher",
+    ];
+    let actions = [
+        "audited",
+        "confirmed",
+        "replayed",
+        "verified",
+        "normalized",
+        "encoded",
+        "checked",
+        "inspected",
+        "bounded",
+        "sealed",
+    ];
+    for idx in 0..80 {
+        let noun = nouns[idx % nouns.len()];
+        let action = actions[(idx * 3 + idx / nouns.len()) % actions.len()];
+        write!(
+            distinct_suffix,
+            "Distinct note {idx} {action} {noun} module_{idx} cleanly. "
+        )
+        .unwrap();
+    }
+    detector.reset();
+    assert_eq!(detector.push(&distinct_suffix), None);
+    assert_eq!(detector.flush(), None);
+
     let mut giant = String::from("Intro prose before loop. ");
-    giant.push_str(&"repeating exact unit here! ".repeat(20));
-    giant.push_str(&"Unique trailing suffix sentence. ".repeat(300));
+    giant.push_str(&loop_unit.repeat(20));
+    let loop_end = giant.len();
+    giant.push_str(&distinct_suffix);
     detector.reset();
     let mid_hit = detector.push(&giant).unwrap();
     assert_eq!(
         detector.detection_kind(),
         Some(ThinkingLoopKind::ExactCycle)
     );
-    assert!(mid_hit.total_reasoning_bytes < giant.len());
+    assert_eq!(mid_hit.repeated_excerpt_len, loop_unit.len());
+    assert!(mid_hit.total_reasoning_bytes < loop_end);
+}
+
+#[test]
+fn lowered_punctuation_and_long_cycle_thresholds_bypass_needle_fast_reject() {
+    let punct_cfg = ThinkingLoopConfig::new().with_punctuation_min_repeated_bytes(32);
+    let mut punct_detector = ThinkingLoopDetector::new(punct_cfg);
+    let punct_stream = format!("prefix1234{}", "!@#$%^&*".repeat(4));
+    let punct_hit = punct_detector
+        .push(&punct_stream)
+        .or_else(|| punct_detector.flush())
+        .unwrap();
+    assert_eq!(
+        punct_detector.detection_kind(),
+        Some(ThinkingLoopKind::ExactCycle)
+    );
+    assert_eq!(punct_hit.repeated_excerpt_len, 8);
+    assert_eq!(punct_hit.repeat_count, 4);
+
+    let newline_cfg = ThinkingLoopConfig::new().with_long_cycle_thresholds(3, 32);
+    let mut newline_detector = ThinkingLoopDetector::new(newline_cfg);
+    let newline_stream = format!("prefix1234{}", "looping\n".repeat(4));
+    let newline_hit = newline_detector
+        .push(&newline_stream)
+        .or_else(|| newline_detector.flush())
+        .unwrap();
+    assert_eq!(
+        newline_detector.detection_kind(),
+        Some(ThinkingLoopKind::ExactCycle)
+    );
+    assert_eq!(newline_hit.repeated_excerpt_len, 8);
+    assert_eq!(newline_hit.repeat_count, 4);
+}
+
+#[test]
+fn config_setters_maintain_cross_field_invariants_regardless_of_call_order() {
+    let small_window = ThinkingLoopConfig::new().with_tail_window_bytes(256);
+    assert_eq!(small_window.tail_window_bytes(), 256);
+    assert!(small_window.exact_max_unit_bytes <= 128);
+    assert!(small_window.exact_short_max_unit_bytes <= small_window.exact_max_unit_bytes);
+    assert!(small_window.exact_short_min_repeated_bytes <= 256);
+    assert!(small_window.exact_long_min_repeated_bytes <= 256);
+    assert!(small_window.exact_punctuation_min_repeated_bytes <= 256);
+    assert!(small_window.exact_check_stride_bytes <= 256);
+
+    let small_unit = ThinkingLoopConfig::new().with_exact_max_unit_bytes(16);
+    assert_eq!(small_unit.exact_max_unit_bytes, 16);
+    assert_eq!(small_unit.exact_short_max_unit_bytes, 16);
+
+    let mut detector = ThinkingLoopDetector::new(small_window);
+    let punct_runaway = "?!?!".repeat(64);
+    let hit = detector
+        .push(&punct_runaway)
+        .or_else(|| detector.flush())
+        .unwrap();
+    assert_eq!(
+        detector.detection_kind(),
+        Some(ThinkingLoopKind::ExactCycle)
+    );
+    assert!(hit.repeat_count >= 64);
 }
 
 #[test]

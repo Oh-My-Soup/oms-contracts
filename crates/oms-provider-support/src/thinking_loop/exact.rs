@@ -204,13 +204,20 @@ impl ExactCycleScanner {
 /// mathematically guarantee `z[unit_len] >= 32` for every valid match.
 fn needle_fast_reject(bytes: &[u8], max_unit: usize, config: &ThinkingLoopConfig) -> bool {
     const NEEDLE_LEN: usize = 32;
-    let short_min_z = config
+    let short_min_repeated_bytes = config
         .exact_short_min_repeated_bytes
-        .saturating_sub(config.exact_short_max_unit_bytes);
-    let long_min_z = config
-        .exact_long_min_repeats
-        .saturating_sub(1)
-        .saturating_mul(config.exact_short_max_unit_bytes.saturating_add(1));
+        .min(config.exact_long_min_repeated_bytes)
+        .min(config.exact_punctuation_min_repeated_bytes);
+    let short_max_unit = config.exact_short_max_unit_bytes.min(max_unit);
+    let short_min_z = short_min_repeated_bytes.saturating_sub(short_max_unit);
+    let long_min_z = if max_unit > config.exact_short_max_unit_bytes {
+        config
+            .exact_long_min_repeats
+            .saturating_sub(1)
+            .saturating_mul(config.exact_short_max_unit_bytes.saturating_add(1))
+    } else {
+        usize::MAX
+    };
     if short_min_z < NEEDLE_LEN || long_min_z < NEEDLE_LEN || bytes.len() < NEEDLE_LEN + 2 {
         return false;
     }

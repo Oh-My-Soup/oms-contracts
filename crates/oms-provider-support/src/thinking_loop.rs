@@ -137,25 +137,25 @@ impl fmt::Display for ThinkingLoopDetection {
 /// callers can never trigger unbounded memory allocations or division-by-zero (`CS-37`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThinkingLoopConfig {
-    pub(crate) semantic_heuristics: bool,
-    pub(crate) tail_window_bytes: usize,
-    pub(crate) exact_max_unit_bytes: usize,
-    pub(crate) exact_check_stride_bytes: usize,
-    pub(crate) exact_short_max_unit_bytes: usize,
-    pub(crate) exact_short_min_repeats: usize,
-    pub(crate) exact_short_min_repeated_bytes: usize,
-    pub(crate) exact_long_min_repeats: usize,
-    pub(crate) exact_long_min_repeated_bytes: usize,
-    pub(crate) exact_punctuation_min_repeated_bytes: usize,
-    pub(crate) segment_max_bytes: usize,
-    pub(crate) segment_min_normalized_bytes: usize,
-    pub(crate) segment_window: usize,
-    pub(crate) segment_similarity_bps: u16,
-    pub(crate) segment_min_count: usize,
-    pub(crate) segment_min_cluster: usize,
-    pub(crate) lex_novelty_window: usize,
-    pub(crate) lex_stall_novelty_floor_bps: u16,
-    pub(crate) lex_stall_min_run: usize,
+    semantic_heuristics: bool,
+    tail_window_bytes: usize,
+    exact_max_unit_bytes: usize,
+    exact_check_stride_bytes: usize,
+    exact_short_max_unit_bytes: usize,
+    exact_short_min_repeats: usize,
+    exact_short_min_repeated_bytes: usize,
+    exact_long_min_repeats: usize,
+    exact_long_min_repeated_bytes: usize,
+    exact_punctuation_min_repeated_bytes: usize,
+    segment_max_bytes: usize,
+    segment_min_normalized_bytes: usize,
+    segment_window: usize,
+    segment_similarity_bps: u16,
+    segment_min_count: usize,
+    segment_min_cluster: usize,
+    lex_novelty_window: usize,
+    lex_stall_novelty_floor_bps: u16,
+    lex_stall_min_run: usize,
 }
 
 impl Default for ThinkingLoopConfig {
@@ -204,6 +204,21 @@ impl ThinkingLoopConfig {
         if self.exact_max_unit_bytes > max_unit {
             self.exact_max_unit_bytes = max_unit;
         }
+        if self.exact_short_max_unit_bytes > self.exact_max_unit_bytes {
+            self.exact_short_max_unit_bytes = self.exact_max_unit_bytes;
+        }
+        if self.exact_short_min_repeated_bytes > self.tail_window_bytes {
+            self.exact_short_min_repeated_bytes = self.tail_window_bytes;
+        }
+        if self.exact_long_min_repeated_bytes > self.tail_window_bytes {
+            self.exact_long_min_repeated_bytes = self.tail_window_bytes;
+        }
+        if self.exact_punctuation_min_repeated_bytes > self.tail_window_bytes {
+            self.exact_punctuation_min_repeated_bytes = self.tail_window_bytes;
+        }
+        if self.exact_check_stride_bytes > self.tail_window_bytes {
+            self.exact_check_stride_bytes = self.tail_window_bytes;
+        }
         self
     }
 
@@ -212,12 +227,15 @@ impl ThinkingLoopConfig {
     pub const fn with_exact_max_unit_bytes(mut self, bytes: usize) -> Self {
         let upper = min_usize(HARD_MAX_EXACT_UNIT_BYTES, self.tail_window_bytes / 2);
         self.exact_max_unit_bytes = clamp_usize(bytes, 16, upper);
+        if self.exact_short_max_unit_bytes > self.exact_max_unit_bytes {
+            self.exact_short_max_unit_bytes = self.exact_max_unit_bytes;
+        }
         self
     }
 
     /// Configure how many new bytes accumulate between exact suffix scans.
     pub const fn with_exact_check_stride_bytes(mut self, bytes: usize) -> Self {
-        self.exact_check_stride_bytes = clamp_usize(bytes, 1, HARD_MAX_TAIL_WINDOW_BYTES);
+        self.exact_check_stride_bytes = clamp_usize(bytes, 1, self.tail_window_bytes);
         self
     }
 
@@ -394,9 +412,12 @@ impl ThinkingLoopDetector {
         if delta.is_empty() || self.detected.is_some() {
             return None;
         }
-        // Process arbitrarily large deltas in bounded UTF-8-safe slices so transient buffers never
-        // grow proportionally to `delta.len()` and mid-delta cycles are caught immediately.
-        let step_cap = self.config.tail_window_bytes;
+        // Process arbitrarily large deltas in bounded UTF-8-safe slices capped by the exact check
+        // stride so transient buffers stay bounded and mid-delta cycles are caught immediately.
+        let step_cap = self
+            .config
+            .exact_check_stride_bytes
+            .min(self.config.tail_window_bytes);
         let mut offset = 0;
         while offset < delta.len() {
             let Some(remaining) = delta.get(offset..) else {

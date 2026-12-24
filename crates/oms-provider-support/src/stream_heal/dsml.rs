@@ -2,15 +2,16 @@
 //! classifier plus standalone leak-stripping helpers (pure Rust, zero regex, `CS-35`, `CS-37`).
 
 /// Maximum byte length of a single `<｜DSML｜...>` / `<|DSML|...>` tag held back while streaming.
-pub(super) const MAX_DSML_TAG_BYTES: usize = 192;
+const MAX_DSML_TAG_BYTES: usize = 192;
 
 /// Maximum byte length of a `DeepSeek` V3 chat-template token (`<｜tool▁outputs▁begin｜>`).
-pub(super) const MAX_DEEPSEEK_TOKEN_BYTES: usize = 40;
+const MAX_DEEPSEEK_TOKEN_BYTES: usize = 40;
 
 const MAX_INNER_SPACES: usize = 4;
 const FULLWIDTH_BAR: &str = "｜";
 const FULLWIDTH_BAR_CHAR: char = '｜';
 const SENTENCEPIECE_SPACE: char = '▁';
+const DEEPSEEK_EOT_LITERAL: &str = "<|EOT|>";
 
 /// Canonical `DeepSeek` V3 template token names (with `▁` normalized to `_`).
 const DEEPSEEK_TEMPLATE_KEYS: &[&str] = &[
@@ -34,7 +35,7 @@ const DEEPSEEK_TEMPLATE_KEYS: &[&str] = &[
     "fim_end",
 ];
 
-const DEEPSEEK_EXACT_LITERALS: &[&str] = &["<｜▁pad▁｜>", "<|EOT|>"];
+const DEEPSEEK_EXACT_LITERALS: &[&str] = &["<｜▁pad▁｜>", DEEPSEEK_EOT_LITERAL];
 
 /// Envelope kind opened/closed by top-level DSML wrapper tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,15 +78,47 @@ pub(super) enum DeepSeekTokenMatch {
 
 /// Classify whether `buf` starts with a DSML tag (`<[/][｜|]{1,2}DSML[｜|]{1,2}name...>`).
 pub(super) fn classify_dsml_tag_at_start(buf: &str, final_eof: bool) -> DsmlTagMatch {
+    match parse_dsml_tag_at_start(buf, final_eof) {
+        ParsedDsmlTag::Complete {
+            byte_len,
+            name,
+            is_closing,
+            is_self_closing,
+        } => {
+            let kind = if is_self_closing {
+                DsmlTagKind::Other
+            } else {
+                classify_tag_name(name, is_closing)
+            };
+            DsmlTagMatch::Complete { byte_len, kind }
+        }
+        ParsedDsmlTag::Incomplete => DsmlTagMatch::Incomplete,
+        ParsedDsmlTag::NoMatch => DsmlTagMatch::NoMatch,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedDsmlTag<'a> {
+    Complete {
+        byte_len: usize,
+        name: &'a str,
+        is_closing: bool,
+        is_self_closing: bool,
+    },
+    Incomplete,
+    NoMatch,
+}
+
+fn parse_dsml_tag_at_start(buf: &str, final_eof: bool) -> ParsedDsmlTag<'_> {
     if !buf.starts_with('<') {
-        return DsmlTagMatch::NoMatch;
+        return ParsedDsmlTag::NoMatch;
     }
     let mut pos: usize = 1;
 
     // Optional leading whitespace (bounded so normal `a <   b` never stalls).
     pos = skip_bounded_spaces(buf, pos);
     if pos == buf.len() {
-        return incomplete_if_streaming(buf.len(), final_eof);
+        return incomplete_parsed_if_streaming(buf.len(), final_eof);
     }
 
     // Optional closing slash `/`.
@@ -94,19 +127,19 @@ pub(super) fn classify_dsml_tag_at_start(buf: &str, final_eof: bool) -> DsmlTagM
         pos = pos.saturating_add(1);
         pos = skip_bounded_spaces(buf, pos);
         if pos == buf.len() {
-            return incomplete_if_streaming(buf.len(), final_eof);
+            return incomplete_parsed_if_streaming(buf.len(), final_eof);
         }
     }
 
     // 1..=2 opening pipes (`|` or `｜`).
     let (after_open_pipes, open_pipes) = consume_pipes(buf, pos);
     if open_pipes == 0 {
-        return DsmlTagMatch::NoMatch;
+        return ParsedDsmlTag::NoMatch;
     }
     pos = after_open_pipes;
     pos = skip_bounded_spaces(buf, pos);
     if pos == buf.len() {
-        return incomplete_if_streaming(buf.len(), final_eof);
+        return incomplete_parsed_if_streaming(buf.len(), final_eof);
     }
 
     // Literal `DSML`.
@@ -114,32 +147,32 @@ pub(super) fn classify_dsml_tag_at_start(buf: &str, final_eof: bool) -> DsmlTagM
     if let Some(after_dsml) = after_pipes.strip_prefix("DSML") {
         pos = buf.len().saturating_sub(after_dsml.len());
     } else if "DSML".starts_with(after_pipes) {
-        return incomplete_if_streaming(buf.len(), final_eof);
+        return incomplete_parsed_if_streaming(buf.len(), final_eof);
     } else {
-        return DsmlTagMatch::NoMatch;
+        return ParsedDsmlTag::NoMatch;
     }
 
     pos = skip_bounded_spaces(buf, pos);
     if pos == buf.len() {
-        return incomplete_if_streaming(buf.len(), final_eof);
+        return incomplete_parsed_if_streaming(buf.len(), final_eof);
     }
 
     // 1..=2 closing pipes (`|` or `｜`).
     let (after_close_pipes, close_pipes) = consume_pipes(buf, pos);
     if close_pipes == 0 {
-        return DsmlTagMatch::NoMatch;
+        return ParsedDsmlTag::NoMatch;
     }
     pos = after_close_pipes;
     pos = skip_bounded_spaces(buf, pos);
     if pos == buf.len() {
-        return incomplete_if_streaming(buf.len(), final_eof);
+        return incomplete_parsed_if_streaming(buf.len(), final_eof);
     }
 
     // Tag name: at least one ASCII letter/underscore/digit starting with an ASCII letter.
     let name_start = pos;
     let bytes = buf.as_bytes();
     if !bytes.get(pos).is_some_and(u8::is_ascii_alphabetic) {
-        return DsmlTagMatch::NoMatch;
+        return ParsedDsmlTag::NoMatch;
     }
     while bytes
         .get(pos)
@@ -156,36 +189,59 @@ pub(super) fn classify_dsml_tag_at_start(buf: &str, final_eof: bool) -> DsmlTagM
         match bytes.get(scan) {
             Some(b'>') => {
                 let byte_len = scan.saturating_add(1);
-                let kind = classify_tag_name(tag_name, is_closing);
-                return DsmlTagMatch::Complete { byte_len, kind };
+                let attr_tail = buf.get(pos..scan).unwrap_or_default().trim_end();
+                let is_self_closing = !is_closing && attr_tail.ends_with('/');
+                return ParsedDsmlTag::Complete {
+                    byte_len,
+                    name: tag_name,
+                    is_closing,
+                    is_self_closing,
+                };
             }
-            Some(b'<' | b'\n' | b'\r') => return DsmlTagMatch::NoMatch,
+            Some(b'<' | b'\n' | b'\r') => return ParsedDsmlTag::NoMatch,
             Some(_) => scan = scan.saturating_add(1),
             None => break,
         }
     }
 
-    if !final_eof && buf.len() < MAX_DSML_TAG_BYTES {
-        DsmlTagMatch::Incomplete
-    } else {
-        DsmlTagMatch::NoMatch
-    }
+    incomplete_parsed_if_streaming(buf.len(), final_eof)
 }
 
 /// Classify whether `buf` starts with a `DeepSeek` V3 chat-template token
 /// (`<｜tool▁calls▁begin｜>`, `<｜Assistant｜>`, `<|EOT|>`, etc., including `_` re-spellings
 /// carrying at least one fullwidth `｜`).
 pub(super) fn classify_deepseek_template_token(buf: &str, final_eof: bool) -> DeepSeekTokenMatch {
+    match parse_deepseek_template_token(buf, final_eof) {
+        ParsedDeepSeekToken::Complete { byte_len, .. } => DeepSeekTokenMatch::Complete(byte_len),
+        ParsedDeepSeekToken::Incomplete => DeepSeekTokenMatch::Incomplete,
+        ParsedDeepSeekToken::NoMatch => DeepSeekTokenMatch::NoMatch,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedDeepSeekToken {
+    Complete {
+        byte_len: usize,
+        key: Option<&'static str>,
+    },
+    Incomplete,
+    NoMatch,
+}
+
+fn parse_deepseek_template_token(buf: &str, final_eof: bool) -> ParsedDeepSeekToken {
     if !buf.starts_with('<') {
-        return DeepSeekTokenMatch::NoMatch;
+        return ParsedDeepSeekToken::NoMatch;
     }
 
     for &literal in DEEPSEEK_EXACT_LITERALS {
         if buf.starts_with(literal) {
-            return DeepSeekTokenMatch::Complete(literal.len());
+            return ParsedDeepSeekToken::Complete {
+                byte_len: literal.len(),
+                key: None,
+            };
         }
         if !final_eof && literal.starts_with(buf) {
-            return DeepSeekTokenMatch::Incomplete;
+            return ParsedDeepSeekToken::Incomplete;
         }
     }
 
@@ -193,9 +249,9 @@ pub(super) fn classify_deepseek_template_token(buf: &str, final_eof: bool) -> De
     let rest_after_lt = buf.get(pos..).unwrap_or_default();
     if rest_after_lt.is_empty() {
         return if final_eof {
-            DeepSeekTokenMatch::NoMatch
+            ParsedDeepSeekToken::NoMatch
         } else {
-            DeepSeekTokenMatch::Incomplete
+            ParsedDeepSeekToken::Incomplete
         };
     }
 
@@ -224,7 +280,7 @@ pub(super) fn classify_deepseek_template_token(buf: &str, final_eof: bool) -> De
             break;
         }
         if pos.saturating_add(consumed_name) >= MAX_DEEPSEEK_TOKEN_BYTES {
-            return DeepSeekTokenMatch::NoMatch;
+            return ParsedDeepSeekToken::NoMatch;
         }
     }
     pos = pos.saturating_add(consumed_name);
@@ -237,9 +293,9 @@ pub(super) fn classify_deepseek_template_token(buf: &str, final_eof: bool) -> De
                 .iter()
                 .any(|known| known.starts_with(&key))
         {
-            return DeepSeekTokenMatch::Incomplete;
+            return ParsedDeepSeekToken::Incomplete;
         }
-        return DeepSeekTokenMatch::NoMatch;
+        return ParsedDeepSeekToken::NoMatch;
     }
 
     let rest_after_name = buf.get(pos..).unwrap_or_default();
@@ -251,24 +307,30 @@ pub(super) fn classify_deepseek_template_token(buf: &str, final_eof: bool) -> De
     };
 
     if !has_leading_bar && !has_trailing_bar {
-        return DeepSeekTokenMatch::NoMatch;
+        return ParsedDeepSeekToken::NoMatch;
     }
-    if !DEEPSEEK_TEMPLATE_KEYS.contains(&key.as_str()) {
-        return DeepSeekTokenMatch::NoMatch;
-    }
+    let Some(&canonical_key) = DEEPSEEK_TEMPLATE_KEYS
+        .iter()
+        .find(|&&known| known == key.as_str())
+    else {
+        return ParsedDeepSeekToken::NoMatch;
+    };
 
     let tail = buf.get(pos..).unwrap_or_default();
     if tail.is_empty() {
         return if !final_eof && buf.len() < MAX_DEEPSEEK_TOKEN_BYTES {
-            DeepSeekTokenMatch::Incomplete
+            ParsedDeepSeekToken::Incomplete
         } else {
-            DeepSeekTokenMatch::NoMatch
+            ParsedDeepSeekToken::NoMatch
         };
     }
     if tail.starts_with('>') {
-        return DeepSeekTokenMatch::Complete(pos.saturating_add(1));
+        return ParsedDeepSeekToken::Complete {
+            byte_len: pos.saturating_add(1),
+            key: Some(canonical_key),
+        };
     }
-    DeepSeekTokenMatch::NoMatch
+    ParsedDeepSeekToken::NoMatch
 }
 
 /// Strip leaked `DeepSeek` `DSML` or chat-template tool-call markup from `text`, preserving
@@ -276,16 +338,20 @@ pub(super) fn classify_deepseek_template_token(buf: &str, final_eof: bool) -> De
 ///
 /// Returns `None` when `text` contains no unquoted leaked markup.
 pub fn strip_dsml_tool_markup(text: &str) -> Option<String> {
-    if !text.contains("DSML") && !text.contains(FULLWIDTH_BAR_CHAR) {
+    if !text.contains("DSML")
+        && !text.contains(FULLWIDTH_BAR_CHAR)
+        && !text.contains(DEEPSEEK_EOT_LITERAL)
+    {
         return None;
     }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     let mut changed = false;
+    let code_spans = find_quoted_code_spans(text);
 
-    for (code_start, code_end) in find_quoted_code_spans(text) {
+    for (code_start, code_end) in code_spans {
         if let Some(prose) = text.get(cursor..code_start) {
-            let stripped = strip_unquoted_dsml_segment(prose);
+            let stripped = strip_unquoted_dsml_segment(prose, cursor == 0, false);
             if stripped != prose {
                 changed = true;
             }
@@ -297,7 +363,7 @@ pub fn strip_dsml_tool_markup(text: &str) -> Option<String> {
         cursor = code_end;
     }
     if let Some(tail) = text.get(cursor..) {
-        let stripped = strip_unquoted_dsml_segment(tail);
+        let stripped = strip_unquoted_dsml_segment(tail, cursor == 0, true);
         if stripped != tail {
             changed = true;
         }
@@ -356,8 +422,54 @@ fn starts_with_dsml_tag_prefix(text: &str) -> bool {
     close_pipes > 0
 }
 
-fn strip_unquoted_dsml_segment(segment: &str) -> String {
-    let mut tags: Vec<(usize, usize, bool)> = Vec::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BlockKey {
+    Dsml(String),
+    DeepSeek(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SegmentTokenKind {
+    BlockOpen(BlockKey),
+    BlockClose(BlockKey),
+    Standalone,
+    SelfClosingDsml,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SegmentToken {
+    start: usize,
+    end: usize,
+    kind: SegmentTokenKind,
+    strips_leading_tool_name: bool,
+}
+
+fn deepseek_block_open(key: &str) -> Option<&'static str> {
+    match key {
+        "tool_calls_begin" => Some("tool_calls"),
+        "tool_call_begin" => Some("tool_call"),
+        "tool_outputs_begin" => Some("tool_outputs"),
+        "tool_output_begin" => Some("tool_output"),
+        "search_begin" => Some("search"),
+        "fim_begin" => Some("fim"),
+        _ => None,
+    }
+}
+
+fn deepseek_block_close(key: &str) -> Option<&'static str> {
+    match key {
+        "tool_calls_end" => Some("tool_calls"),
+        "tool_call_end" => Some("tool_call"),
+        "tool_outputs_end" => Some("tool_outputs"),
+        "tool_output_end" => Some("tool_output"),
+        "search_end" => Some("search"),
+        "fim_end" => Some("fim"),
+        _ => None,
+    }
+}
+
+fn scan_unquoted_segment_tokens(segment: &str) -> Vec<SegmentToken> {
+    let mut tokens = Vec::new();
     let mut pos = 0;
     while pos < segment.len() {
         let Some(rest) = segment.get(pos..) else {
@@ -368,57 +480,233 @@ fn strip_unquoted_dsml_segment(segment: &str) -> String {
         };
         let start = pos.saturating_add(rel);
         let at_start = segment.get(start..).unwrap_or_default();
-        if let DsmlTagMatch::Complete { byte_len, .. } = classify_dsml_tag_at_start(at_start, true)
+        if let ParsedDsmlTag::Complete {
+            byte_len,
+            name,
+            is_closing,
+            is_self_closing,
+        } = parse_dsml_tag_at_start(at_start, true)
         {
-            let closing = at_start
-                .get(1..)
-                .is_some_and(|after| after.trim_start().starts_with('/'));
-            tags.push((start, start.saturating_add(byte_len), closing));
-            pos = start.saturating_add(byte_len);
+            let (kind, strips_leading_tool_name) = if is_closing {
+                (
+                    SegmentTokenKind::BlockClose(BlockKey::Dsml(name.to_owned())),
+                    false,
+                )
+            } else if is_self_closing {
+                (SegmentTokenKind::SelfClosingDsml, true)
+            } else {
+                (
+                    SegmentTokenKind::BlockOpen(BlockKey::Dsml(name.to_owned())),
+                    true,
+                )
+            };
+            let end = start.saturating_add(byte_len);
+            tokens.push(SegmentToken {
+                start,
+                end,
+                kind,
+                strips_leading_tool_name,
+            });
+            pos = end;
             continue;
         }
-        if let DeepSeekTokenMatch::Complete(byte_len) =
-            classify_deepseek_template_token(at_start, true)
+        if let ParsedDeepSeekToken::Complete { byte_len, key } =
+            parse_deepseek_template_token(at_start, true)
         {
-            let raw = at_start.get(..byte_len).unwrap_or_default();
-            let closing = raw.contains("end");
-            tags.push((start, start.saturating_add(byte_len), closing));
-            pos = start.saturating_add(byte_len);
+            let (kind, strips_leading_tool_name) = match key {
+                Some(key_name) => {
+                    if let Some(block) = deepseek_block_open(key_name) {
+                        let tool_block = matches!(
+                            block,
+                            "tool_calls" | "tool_call" | "tool_outputs" | "tool_output"
+                        );
+                        (
+                            SegmentTokenKind::BlockOpen(BlockKey::DeepSeek(block)),
+                            tool_block,
+                        )
+                    } else if let Some(block) = deepseek_block_close(key_name) {
+                        (
+                            SegmentTokenKind::BlockClose(BlockKey::DeepSeek(block)),
+                            false,
+                        )
+                    } else {
+                        (SegmentTokenKind::Standalone, false)
+                    }
+                }
+                None => (SegmentTokenKind::Standalone, false),
+            };
+            let end = start.saturating_add(byte_len);
+            tokens.push(SegmentToken {
+                start,
+                end,
+                kind,
+                strips_leading_tool_name,
+            });
+            pos = end;
             continue;
         }
         pos = start.saturating_add(1);
     }
+    tokens
+}
 
-    let (Some(&(first_start, _, _)), Some(&(_, last_end, last_closing))) =
-        (tags.first(), tags.last())
-    else {
+fn strip_unquoted_dsml_segment(
+    segment: &str,
+    is_first_segment: bool,
+    is_tail_segment: bool,
+) -> String {
+    let tokens = scan_unquoted_segment_tokens(segment);
+    if tokens.is_empty() {
         return segment.to_owned();
-    };
+    }
 
-    let mut cut_start = first_start;
-    if let Some(before_first) = segment.get(..first_start) {
-        if let Some(stripped_start) = trailing_tool_name_line_start(before_first) {
-            cut_start = stripped_start;
+    let mut matched_close: Vec<Option<usize>> = vec![None; tokens.len()];
+    let mut open_stack: Vec<(usize, &BlockKey)> = Vec::new();
+    for (idx, token) in tokens.iter().enumerate() {
+        match &token.kind {
+            SegmentTokenKind::BlockOpen(key) => {
+                open_stack.push((idx, key));
+            }
+            SegmentTokenKind::BlockClose(key) => {
+                if let Some(stack_pos) = open_stack
+                    .iter()
+                    .rposition(|(_, open_key)| *open_key == key)
+                {
+                    if let Some(&(open_idx, _)) = open_stack.get(stack_pos) {
+                        if let Some(slot) = matched_close.get_mut(open_idx) {
+                            *slot = Some(idx);
+                        }
+                    }
+                    open_stack.truncate(stack_pos);
+                }
+            }
+            SegmentTokenKind::Standalone | SegmentTokenKind::SelfClosingDsml => {}
         }
     }
 
-    let mut cut_end = last_end;
-    if !last_closing {
-        if let Some(after_last) = segment.get(last_end..) {
-            if let Some(blank_pos) = find_blank_line(after_last) {
-                cut_end = last_end.saturating_add(blank_pos);
-            } else {
-                cut_end = segment.len();
+    let mut spans: Vec<(usize, usize, bool)> = Vec::new();
+    let mut prev_end: usize = 0;
+    let mut idx = 0;
+    while let Some(token) = tokens.get(idx) {
+        let mut cut_start = token.start;
+        if token.strips_leading_tool_name {
+            if let Some(before) = segment.get(prev_end..cut_start) {
+                if let Some(rel_start) = trailing_tool_name_line_start(before) {
+                    cut_start = prev_end.saturating_add(rel_start);
+                }
+            }
+        }
+
+        match &token.kind {
+            SegmentTokenKind::BlockOpen(_) => {
+                if let Some(Some(close_idx)) = matched_close.get(idx).copied() {
+                    let cut_end = tokens.get(close_idx).map_or(token.end, |close| close.end);
+                    spans.push((cut_start, cut_end, true));
+                    prev_end = cut_end;
+                    idx = close_idx.saturating_add(1);
+                } else {
+                    let mut cut_end = segment
+                        .get(token.end..)
+                        .and_then(find_blank_line)
+                        .map_or(segment.len(), |rel| token.end.saturating_add(rel));
+                    idx = idx.saturating_add(1);
+                    while let Some(next_tok) = tokens.get(idx) {
+                        if next_tok.start >= cut_end {
+                            break;
+                        }
+                        if let Some(Some(close_idx)) = matched_close.get(idx).copied() {
+                            let inner_end = tokens
+                                .get(close_idx)
+                                .map_or(next_tok.end, |close| close.end);
+                            if inner_end > cut_end {
+                                cut_end = inner_end;
+                            }
+                            idx = close_idx.saturating_add(1);
+                        } else {
+                            if next_tok.end > cut_end {
+                                cut_end = next_tok.end;
+                            }
+                            idx = idx.saturating_add(1);
+                        }
+                    }
+                    spans.push((cut_start, cut_end, true));
+                    prev_end = cut_end;
+                }
+            }
+            SegmentTokenKind::BlockClose(_)
+            | SegmentTokenKind::Standalone
+            | SegmentTokenKind::SelfClosingDsml => {
+                spans.push((cut_start, token.end, false));
+                prev_end = token.end;
+                idx = idx.saturating_add(1);
             }
         }
     }
 
-    let before = segment.get(..cut_start).unwrap_or_default().trim_end();
-    let after = segment.get(cut_end..).unwrap_or_default().trim_start();
-    if !before.is_empty() && !after.is_empty() {
-        format!("{before}\n\n{after}")
+    let mut out = String::with_capacity(segment.len());
+    let mut cursor = 0;
+    let mut collapse_after_block = false;
+    for &(cut_start, cut_end, is_block) in &spans {
+        if let Some(kept) = segment.get(cursor..cut_start) {
+            append_kept_slice(&mut out, kept, collapse_after_block, is_first_segment);
+        }
+        cursor = cut_end;
+        collapse_after_block = is_block;
+    }
+    if let Some(tail) = segment.get(cursor..) {
+        append_kept_slice(&mut out, tail, collapse_after_block, is_first_segment);
+    }
+    if is_tail_segment
+        && spans
+            .last()
+            .is_some_and(|&(_, cut_end, is_block)| is_block && cut_end == segment.len())
+    {
+        let trimmed_len = out.trim_end_matches([' ', '\t', '\r', '\n']).len();
+        out.truncate(trimmed_len);
+    }
+    out
+}
+
+fn append_kept_slice(
+    out: &mut String,
+    kept: &str,
+    collapse_after_block: bool,
+    is_first_segment: bool,
+) {
+    if !collapse_after_block || kept.is_empty() {
+        out.push_str(kept);
+        return;
+    }
+    if out.is_empty() {
+        if is_first_segment {
+            out.push_str(kept.trim_start_matches(['\r', '\n']));
+        } else {
+            out.push_str(kept);
+        }
+        return;
+    }
+    let trailing_nls = out
+        .bytes()
+        .rev()
+        .take_while(|byte| matches!(*byte, b'\n' | b'\r'))
+        .filter(|byte| *byte == b'\n')
+        .count();
+    if trailing_nls == 0 {
+        out.push_str(kept);
+        return;
+    }
+    if trailing_nls >= 2 {
+        out.push_str(kept.trim_start_matches(['\r', '\n']));
+        return;
+    }
+    if let Some(after_crlf) = kept.strip_prefix("\r\n") {
+        out.push_str("\r\n");
+        out.push_str(after_crlf.trim_start_matches(['\r', '\n']));
+    } else if let Some(after_lf) = kept.strip_prefix('\n') {
+        out.push('\n');
+        out.push_str(after_lf.trim_start_matches(['\r', '\n']));
     } else {
-        format!("{before}{after}")
+        out.push_str(kept);
     }
 }
 
@@ -541,10 +829,10 @@ fn classify_tag_name(name: &str, is_closing: bool) -> DsmlTagKind {
     }
 }
 
-const fn incomplete_if_streaming(buf_len: usize, final_eof: bool) -> DsmlTagMatch {
+const fn incomplete_parsed_if_streaming(buf_len: usize, final_eof: bool) -> ParsedDsmlTag<'static> {
     if !final_eof && buf_len < MAX_DSML_TAG_BYTES {
-        DsmlTagMatch::Incomplete
+        ParsedDsmlTag::Incomplete
     } else {
-        DsmlTagMatch::NoMatch
+        ParsedDsmlTag::NoMatch
     }
 }

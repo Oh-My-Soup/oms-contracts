@@ -2,10 +2,22 @@
 //! sections (`CS-37`).
 
 /// Maximum bytes held back while disambiguating a line-start fence inside ```` ```thinking ````.
-pub(super) const MAX_FENCE_CANDIDATE_BYTES: usize = 64;
+const MAX_FENCE_CANDIDATE_BYTES: usize = 64;
 
 /// Maximum contiguous backtick/tilde run length tracked as a Markdown fence opener.
 pub(super) const MAX_FENCE_RUN_LEN: usize = 32;
+
+/// Result of advancing [`VisibleFenceTracker`] by one byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VisibleFenceAdvance {
+    /// Stay inside the fenced code block.
+    Continue,
+    /// The `\n` that terminates a valid closing fence line was just consumed.
+    Closed,
+    /// A backtick appeared on the opening line of a backtick fence (forbidden by `CommonMark` §4.5),
+    /// so the opening run of `ticks` backticks is actually an inline code span delimiter.
+    InlineBacktickFallback { ticks: usize },
+}
 
 /// Zero-buffer line-level closing-fence tracker for user-facing Markdown fenced code blocks
 /// (```` ``` ```` and `~~~`) and nested code fences inside ```` ```thinking ````.
@@ -47,14 +59,28 @@ impl VisibleFenceTracker {
         }
     }
 
-    /// Advance by one byte. Returns `true` on the `\n` that completes a valid closing fence line.
-    pub(super) fn advance_byte(&mut self, byte: u8) -> bool {
+    /// Advance by one byte, reporting whether the fence stays open, closes on a valid closing
+    /// fence line, or must fall back to an inline code span due to a backtick in a backtick
+    /// fence's opening info string (`CommonMark` §4.5).
+    pub(super) fn advance_byte(&mut self, byte: u8) -> VisibleFenceAdvance {
         match self.phase {
-            LinePhase::OpeningLine | LinePhase::Body => {
+            LinePhase::OpeningLine => {
+                if byte == b'\n' {
+                    self.phase = LinePhase::LeadingSpaces(0);
+                    VisibleFenceAdvance::Continue
+                } else if self.fence_char == b'`' && byte == b'`' {
+                    VisibleFenceAdvance::InlineBacktickFallback {
+                        ticks: self.fence_len,
+                    }
+                } else {
+                    VisibleFenceAdvance::Continue
+                }
+            }
+            LinePhase::Body => {
                 if byte == b'\n' {
                     self.phase = LinePhase::LeadingSpaces(0);
                 }
-                false
+                VisibleFenceAdvance::Continue
             }
             LinePhase::LeadingSpaces(spaces) => {
                 if byte == b' ' && spaces < 3 {
@@ -66,32 +92,40 @@ impl VisibleFenceTracker {
                 } else {
                     self.phase = LinePhase::Body;
                 }
-                false
+                VisibleFenceAdvance::Continue
             }
             LinePhase::FenceRun(run) => {
                 if byte == self.fence_char {
                     self.phase = LinePhase::FenceRun(run.saturating_add(1));
-                    false
+                    VisibleFenceAdvance::Continue
                 } else if matches!(byte, b' ' | b'\t' | b'\r') {
                     self.phase = LinePhase::TrailingWs(run);
-                    false
+                    VisibleFenceAdvance::Continue
                 } else if byte == b'\n' {
                     self.phase = LinePhase::LeadingSpaces(0);
-                    run >= self.fence_len
+                    if run >= self.fence_len {
+                        VisibleFenceAdvance::Closed
+                    } else {
+                        VisibleFenceAdvance::Continue
+                    }
                 } else {
                     self.phase = LinePhase::Body;
-                    false
+                    VisibleFenceAdvance::Continue
                 }
             }
             LinePhase::TrailingWs(run) => {
                 if matches!(byte, b' ' | b'\t' | b'\r') {
-                    false
+                    VisibleFenceAdvance::Continue
                 } else if byte == b'\n' {
                     self.phase = LinePhase::LeadingSpaces(0);
-                    run >= self.fence_len
+                    if run >= self.fence_len {
+                        VisibleFenceAdvance::Closed
+                    } else {
+                        VisibleFenceAdvance::Continue
+                    }
                 } else {
                     self.phase = LinePhase::Body;
-                    false
+                    VisibleFenceAdvance::Continue
                 }
             }
         }
@@ -145,7 +179,7 @@ impl FencedThinkingState {
             let bytes = buf.as_bytes();
             let mut closed_at = None;
             for (idx, &byte) in bytes.iter().enumerate() {
-                if tracker.advance_byte(byte) {
+                if matches!(tracker.advance_byte(byte), VisibleFenceAdvance::Closed) {
                     closed_at = Some(idx.saturating_add(1));
                     break;
                 }
@@ -233,39 +267,42 @@ impl FencedThinkingState {
             return FencedStep::Continue;
         }
 
-        // We have >= 3 backticks at top-level line start. Inspect info string.
+        // We have >= 3 backticks at top-level line start. Inspect info string within the same
+        // bounded candidate window regardless of whether `\n` has already arrived.
         let rest = buf.get(ticks_end..).unwrap_or_default();
         if let Some(nl_rel) = rest.find('\n') {
-            let line_info = rest
-                .get(..nl_rel)
-                .unwrap_or_default()
-                .strip_suffix('\r')
-                .unwrap_or_else(|| rest.get(..nl_rel).unwrap_or_default());
-            if line_info.trim().is_empty() {
-                // Bare close fence line: consume fence + whitespace, leaving `\n` for visible text.
-                let close_end = ticks_end.saturating_add(nl_rel);
-                buf.drain(..close_end);
-                return FencedStep::Closed;
-            }
-            if is_language_token(line_info) {
-                // Language-tagged inner code fence opener inside thinking.
-                let line_end = ticks_end.saturating_add(nl_rel).saturating_add(1);
-                if let Some(line) = buf.get(..line_end) {
-                    thinking_out.push_str(line);
+            let close_end = ticks_end.saturating_add(nl_rel);
+            if close_end <= MAX_FENCE_CANDIDATE_BYTES {
+                let raw_info = rest.get(..nl_rel).unwrap_or_default();
+                let line_info = raw_info.strip_suffix('\r').unwrap_or(raw_info);
+                if is_horizontal_ws(line_info) {
+                    // Bare close fence line: consume fence + whitespace, leaving `\n` for visible
+                    // text.
+                    buf.drain(..close_end);
+                    return FencedStep::Closed;
                 }
-                buf.drain(..line_end);
-                self.inner = Some(VisibleFenceTracker::new(b'`', ticks, false));
-                self.at_line_start = true;
-                return FencedStep::Continue;
+                if is_language_token(line_info) {
+                    // Language-tagged inner code fence opener inside thinking.
+                    let line_end = close_end.saturating_add(1);
+                    if let Some(line) = buf.get(..line_end) {
+                        thinking_out.push_str(line);
+                    }
+                    buf.drain(..line_end);
+                    self.inner = Some(VisibleFenceTracker::new(b'`', ticks, false));
+                    self.at_line_start = true;
+                    return FencedStep::Continue;
+                }
             }
-            // Prose after ``` on the same line: inline close followed by visible reply.
+            // Oversized candidate or prose after ``` on the same line: inline close followed by
+            // visible reply.
             buf.drain(..ticks_end);
             return FencedStep::Closed;
         }
 
         // No newline yet.
+        let trimmed_cr = rest.strip_suffix('\r').unwrap_or(rest);
         if final_eof {
-            if rest.trim().is_empty() {
+            if buf.len() <= MAX_FENCE_CANDIDATE_BYTES && is_horizontal_ws(trimmed_cr) {
                 buf.clear();
             } else {
                 buf.drain(..ticks_end);
@@ -273,19 +310,14 @@ impl FencedThinkingState {
             return FencedStep::Closed;
         }
 
-        let trimmed_cr = rest.strip_suffix('\r').unwrap_or(rest);
-        if trimmed_cr.is_empty() || trimmed_cr.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
-            if buf.len() >= MAX_FENCE_CANDIDATE_BYTES {
-                buf.drain(..ticks_end);
-                return FencedStep::Closed;
-            }
-            return FencedStep::Hold;
-        }
-        if is_language_token(trimmed_cr) && buf.len() < MAX_FENCE_CANDIDATE_BYTES {
+        if buf.len() <= MAX_FENCE_CANDIDATE_BYTES
+            && (is_horizontal_ws(trimmed_cr) || is_language_token(trimmed_cr))
+        {
             return FencedStep::Hold;
         }
 
-        // Non-language-token tail (e.g. ```Visible reply): close thinking immediately.
+        // Oversized candidate or non-language-token tail (e.g. ```Visible reply): close thinking
+        // immediately.
         buf.drain(..ticks_end);
         FencedStep::Closed
     }
@@ -324,6 +356,11 @@ impl FencedThinkingState {
         self.at_line_start = false;
         FencedStep::Continue
     }
+}
+
+/// True when `info` contains only ASCII horizontal spaces/tabs (including empty string).
+fn is_horizontal_ws(info: &str) -> bool {
+    info.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
 }
 
 /// True when `info` is a single language-tag token (e.g. `rs`, `python`, `c++`, `tool_code`).

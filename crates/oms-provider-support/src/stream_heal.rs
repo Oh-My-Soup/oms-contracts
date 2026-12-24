@@ -160,6 +160,13 @@ impl ThinkingTagKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HarmonyHeaderPrefix {
+    ChannelOnly,
+    StartChannel,
+    StartAssistantChannel,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HealerState {
     VisibleProse,
@@ -169,7 +176,7 @@ enum HealerState {
     InFencedThinking(FencedThinkingState),
     HarmonyAfterStart,
     HarmonyAfterAssistant,
-    HarmonyChannelHeader,
+    HarmonyChannelHeader { prefix: HarmonyHeaderPrefix },
     HarmonyToolBody,
     InDsmlEnvelope { close_kind: DsmlEnvelopeKind },
 }

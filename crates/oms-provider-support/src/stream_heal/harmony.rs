@@ -196,8 +196,12 @@ pub fn detect_harmony_leak(
             .find(|token| at_pos.starts_with(**token))
         {
             if !is_inside_ranges(&fences, pos) {
+                let mut classes = vec![HarmonySignalClass::HarmonyControl];
+                if parsed_end.is_some_and(|boundary| pos >= boundary) {
+                    classes.push(HarmonySignalClass::TrailingPastParse);
+                }
                 signals.push(HarmonySignal {
-                    classes: vec![HarmonySignalClass::HarmonyControl],
+                    classes,
                     start: pos,
                     end: pos.saturating_add(token.len()),
                     text: token.to_owned(),
@@ -230,13 +234,11 @@ pub fn detect_harmony_leak(
             let end = after_prefix.saturating_add(ident_len);
             if !is_inside_ranges(&fences, start) {
                 let mut classes = vec![HarmonySignalClass::Marker];
-                let adjacent =
-                    slice_utf8_window(text, start.saturating_sub(64), end.saturating_add(16));
                 let near =
                     slice_utf8_window(text, start.saturating_sub(16), end.saturating_add(16));
                 let forward = slice_utf8_window(text, start, start.saturating_add(240));
 
-                if has_channel_word_before_marker(adjacent) {
+                if has_channel_word_before_marker(text, start) {
                     classes.push(HarmonySignalClass::ChannelWord);
                 }
                 if has_glitch_token(near) {
@@ -299,10 +301,38 @@ fn match_identifier_len(rest: &str) -> usize {
         .count()
 }
 
+fn parse_fence_run(line: &str) -> Option<(u8, usize, &str)> {
+    let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+    let bytes = trimmed_cr.as_bytes();
+    let spaces = bytes
+        .iter()
+        .take(4)
+        .take_while(|byte| **byte == b' ')
+        .count();
+    if spaces > 3 {
+        return None;
+    }
+    let &fence_char = bytes.get(spaces)?;
+    if fence_char != b'`' && fence_char != b'~' {
+        return None;
+    }
+    let run = bytes
+        .get(spaces..)?
+        .iter()
+        .take_while(|byte| **byte == fence_char)
+        .count();
+    if run < 3 {
+        return None;
+    }
+    let rest = trimmed_cr
+        .get(spaces.saturating_add(run)..)
+        .unwrap_or_default();
+    Some((fence_char, run, rest))
+}
+
 fn compute_fence_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
-    let mut in_fence = false;
-    let mut fence_start = 0;
+    let mut open_fence: Option<(u8, usize, usize)> = None;
     let mut line_start = 0;
     while line_start <= text.len() {
         let rest = text.get(line_start..).unwrap_or_default();
@@ -312,14 +342,17 @@ fn compute_fence_ranges(text: &str) -> Vec<(usize, usize)> {
             None => text.len(),
         };
         let line = text.get(line_start..line_end).unwrap_or_default();
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            if in_fence {
-                ranges.push((fence_start, line_end));
-                in_fence = false;
-            } else {
-                fence_start = line_start;
-                in_fence = true;
+        if let Some((fence_char, run, after_fence)) = parse_fence_run(line) {
+            if let Some((open_char, open_len, fence_start)) = open_fence {
+                if fence_char == open_char
+                    && run >= open_len
+                    && after_fence.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+                {
+                    ranges.push((fence_start, line_end));
+                    open_fence = None;
+                }
+            } else if fence_char == b'~' || !after_fence.contains('`') {
+                open_fence = Some((fence_char, run, line_start));
             }
         }
         let Some(rel) = newline else {
@@ -327,7 +360,7 @@ fn compute_fence_ranges(text: &str) -> Vec<(usize, usize)> {
         };
         line_start = line_start.saturating_add(rel).saturating_add(1);
     }
-    if in_fence {
+    if let Some((_, _, fence_start)) = open_fence {
         ranges.push((fence_start, text.len()));
     }
     ranges
@@ -357,7 +390,7 @@ fn slice_utf8_window(text: &str, raw_start: usize, raw_end: usize) -> &str {
     text.get(start..end).unwrap_or_default()
 }
 
-fn has_channel_word_before_marker(adjacent: &str) -> bool {
+fn has_channel_word_before_marker(text: &str, marker_start: usize) -> bool {
     const CHANNEL_WORDS: &[&str] = &[
         "analysis",
         "commentary",
@@ -367,21 +400,21 @@ fn has_channel_word_before_marker(adjacent: &str) -> bool {
         "developer",
         "tool",
     ];
-    let Some(marker_pos) = adjacent.find("to=functions.") else {
-        return false;
-    };
-    let before = adjacent.get(..marker_pos).unwrap_or_default();
+    let before_all = text.get(..marker_start).unwrap_or_default();
+    let before = slice_utf8_window(text, marker_start.saturating_sub(64), marker_start);
     if before.is_empty() || !before.chars().next_back().is_some_and(char::is_whitespace) {
         return false;
     }
     let trimmed = before.trim_end();
+    let trimmed_end_in_text =
+        marker_start.saturating_sub(before.len().saturating_sub(trimmed.len()));
     CHANNEL_WORDS.iter().any(|word| {
-        trimmed.strip_suffix(word).is_some_and(|prefix| {
-            prefix
-                .chars()
-                .next_back()
+        trimmed.strip_suffix(word).is_some()
+            && trimmed_end_in_text
+                .checked_sub(word.len())
+                .and_then(|word_start| before_all.get(..word_start))
+                .and_then(|prefix| prefix.chars().next_back())
                 .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        })
     })
 }
 

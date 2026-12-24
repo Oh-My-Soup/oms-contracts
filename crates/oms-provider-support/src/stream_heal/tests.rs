@@ -407,3 +407,343 @@ fn dsml_heal_modes_and_reset_toggle_envelope_stripping_cleanly() {
     let second = reusable.push("fresh visible text");
     assert_eq!(second.text_delta, "fresh visible text");
 }
+
+fn heal_with_config_by_raw_bytes(
+    config: StreamHealConfig,
+    input: &str,
+    step_bytes: usize,
+) -> StreamHealChunk {
+    let mut healer = StreamMarkupHealer::with_config(config);
+    let mut combined = StreamHealChunk::default();
+    for piece in input.as_bytes().chunks(step_bytes) {
+        let part = healer.push_bytes(piece);
+        assert!(
+            healer.buffered_len() <= StreamMarkupHealer::max_holdback_bytes(),
+            "byte holdback {} exceeded cap {}",
+            healer.buffered_len(),
+            StreamMarkupHealer::max_holdback_bytes()
+        );
+        combined.merge(&part);
+    }
+    let tail = healer.flush();
+    combined.merge(&tail);
+    assert_eq!(healer.buffered_len(), 0);
+    combined
+}
+
+fn heal_with_config_whole(config: StreamHealConfig, input: &str) -> StreamHealChunk {
+    let mut healer = StreamMarkupHealer::with_config(config);
+    let mut out = healer.push(input);
+    let tail = healer.flush();
+    out.merge(&tail);
+    out
+}
+
+#[test]
+fn harmony_channel_header_at_max_length_heals_equivalently_across_byte_chunks() {
+    for pad_spaces in [110, 112, 120] {
+        let sample = format!(
+            "<|channel|>analysis{}<|message|>secret<|end|>visible",
+            " ".repeat(pad_spaces)
+        );
+        let whole = heal_stream_text(&sample);
+        assert_eq!(whole.thinking_delta, "secret", "pad {pad_spaces}");
+        assert_eq!(whole.text_delta, "visible", "pad {pad_spaces}");
+        for step in [1, 2, 3, 7] {
+            assert_eq!(
+                heal_by_raw_bytes(&sample, step),
+                whole,
+                "pad {pad_spaces} step {step}"
+            );
+            assert_eq!(
+                heal_by_chars(&sample, step),
+                whole,
+                "pad {pad_spaces} char step {step}"
+            );
+        }
+    }
+
+    // 129-byte header exceeds MAX_HARMONY_HEADER_BYTES and must abort identically across chunks.
+    let oversized = format!(
+        "<|channel|>analysis{}<|message|>secret<|end|>visible",
+        " ".repeat(121)
+    );
+    let whole_over = heal_stream_text(&oversized);
+    assert_eq!(whole_over.thinking_delta, "");
+    assert_eq!(
+        whole_over.text_delta,
+        format!("analysis{}secretvisible", " ".repeat(121))
+    );
+    for step in [1, 2, 5] {
+        assert_eq!(
+            heal_by_raw_bytes(&oversized, step),
+            whole_over,
+            "oversized step {step}"
+        );
+    }
+}
+
+#[test]
+fn fenced_thinking_oversized_trailing_spaces_and_language_tags_match_across_chunks() {
+    let cases = [
+        format!("```thinking\nplan\n```{} \nvisible", " ".repeat(60)),
+        format!("```thinking\nplan\n```{}\nvisible", " ".repeat(62)),
+        format!("```thinking\nplan\n```{}\nvisible", " ".repeat(80)),
+        format!("```thinking\nplan\n```{}\r\nvisible", " ".repeat(60)),
+        format!("```thinking\nplan\n```{}\r\nvisible", " ".repeat(61)),
+        format!(
+            "```thinking\nplan\n```{}\ncode\n```\nstill thinking\n```\nvisible",
+            "a".repeat(61)
+        ),
+        format!(
+            "```thinking\nplan\n```{}\ncode\n```\nstill thinking\n```\nvisible",
+            "a".repeat(62)
+        ),
+        format!(
+            "```thinking\nplan\n```{}\ncode\n```\nstill thinking\n```\nvisible",
+            "a".repeat(80)
+        ),
+        "```thinking\nplan\n```\u{00A0}\nvisible".to_owned(),
+    ];
+
+    for sample in &cases {
+        let whole = heal_stream_text(sample);
+        for step in [1, 2, 3, 7] {
+            assert_eq!(
+                heal_by_raw_bytes(sample, step),
+                whole,
+                "byte step {step} for {sample:?}"
+            );
+            assert_eq!(
+                heal_by_chars(sample, step),
+                whole,
+                "char step {step} for {sample:?}"
+            );
+        }
+    }
+
+    // 61 trailing spaces fits within the 64-byte candidate window and closes cleanly.
+    let within_cap = heal_stream_text(&cases[0]);
+    assert_eq!(within_cap.thinking_delta, "plan\n");
+    assert_eq!(within_cap.text_delta, "\nvisible");
+
+    // 61-byte inner language tag fits within the 64-byte candidate window and stays inside thinking.
+    let inner_within_cap = heal_stream_text(&cases[5]);
+    assert!(inner_within_cap.thinking_delta.contains("still thinking\n"));
+    assert_eq!(inner_within_cap.text_delta, "\nvisible");
+}
+
+#[test]
+fn disabling_harmony_stripping_preserves_non_analysis_tokens_and_malformed_headers() {
+    let config = StreamHealConfig::new().with_strip_harmony_tokens(false);
+
+    for sample in [
+        "<|start|>assistant<|channel|>final<|message|>Hello",
+        "<|start|><|message|>Hello",
+        "<|start|>assistant<|message|>Hello",
+        "<|start|>assistant<|channel|>broken\nHello",
+        "<|start|>assistant<|channel|>commentary to=functions.edit<|message|>{\"a\":1}<|call|>Hello",
+        "<|channel|>final<|message|>Hello<|end|>",
+    ] {
+        let whole = heal_with_config_whole(config, sample);
+        assert_eq!(whole.thinking_delta, "", "sample {sample:?}");
+        assert_eq!(whole.text_delta, sample, "sample {sample:?}");
+        assert_eq!(whole.stripped_tokens, 0, "sample {sample:?}");
+        assert_eq!(
+            heal_with_config_by_raw_bytes(config, sample, 1),
+            whole,
+            "1-byte {sample:?}"
+        );
+    }
+
+    let analysis_then_final = "<|start|>assistant<|channel|>analysis<|message|>secret<|end|><|start|>assistant<|channel|>final<|message|>Hello";
+    let whole_af = heal_with_config_whole(config, analysis_then_final);
+    assert_eq!(whole_af.thinking_delta, "secret");
+    assert_eq!(
+        whole_af.text_delta,
+        "<|start|>assistant<|channel|>final<|message|>Hello"
+    );
+    assert_eq!(whole_af.stripped_tokens, 0);
+    assert_eq!(
+        heal_with_config_by_raw_bytes(config, analysis_then_final, 1),
+        whole_af
+    );
+
+    let direct_transition =
+        "<|channel|>analysis<|message|>secret<|start|>assistant<|channel|>final<|message|>Hello";
+    let whole_dt = heal_with_config_whole(config, direct_transition);
+    assert_eq!(whole_dt.thinking_delta, "secret");
+    assert_eq!(
+        whole_dt.text_delta,
+        "<|start|>assistant<|channel|>final<|message|>Hello"
+    );
+    assert_eq!(whole_dt.stripped_tokens, 0);
+    assert_eq!(
+        heal_with_config_by_raw_bytes(config, direct_transition, 1),
+        whole_dt
+    );
+}
+
+#[test]
+fn dsml_stripper_preserves_intervening_prose_standalone_tokens_and_strips_eot() {
+    let separated = "Before <｜DSML｜tool_calls>junk1</｜DSML｜tool_calls> preserved middle prose <｜DSML｜parameter name=\"a\">val</｜DSML｜parameter> after";
+    let cleaned = strip_dsml_tool_markup(separated).unwrap();
+    assert!(cleaned.contains("Before"));
+    assert!(cleaned.contains("preserved middle prose"));
+    assert!(cleaned.contains("after"));
+    assert!(!cleaned.contains("junk1"));
+    assert!(!cleaned.contains("parameter"));
+
+    assert_eq!(
+        strip_dsml_tool_markup("Hello <｜Assistant｜>answer").as_deref(),
+        Some("Hello answer")
+    );
+    assert_eq!(
+        strip_dsml_tool_markup("Hi <｜User｜>one <｜begin▁of▁sentence｜>two <｜▁pad▁｜>three")
+            .as_deref(),
+        Some("Hi one two three")
+    );
+    assert_eq!(
+        strip_dsml_tool_markup("Finished reply.<|EOT|> Trailing note.").as_deref(),
+        Some("Finished reply. Trailing note.")
+    );
+    assert_eq!(strip_dsml_tool_markup("Plain text without markers"), None);
+
+    let unclosed_then_prose = concat!(
+        "Intro\n\n",
+        "<｜DSML｜invoke name=\"bash\">truncated\n\n",
+        "Legitimate middle paragraph.\n\n",
+        "<｜DSML｜parameter name=\"cmd\">ls</｜DSML｜parameter>\n\n",
+        "Outro"
+    );
+    let cleaned_unclosed = strip_dsml_tool_markup(unclosed_then_prose).unwrap();
+    assert!(cleaned_unclosed.contains("Intro"));
+    assert!(cleaned_unclosed.contains("Legitimate middle paragraph."));
+    assert!(cleaned_unclosed.contains("Outro"));
+    assert!(!cleaned_unclosed.contains("truncated"));
+    assert!(!cleaned_unclosed.contains("parameter"));
+}
+
+#[test]
+fn harmony_leak_detector_handles_tool_arg_control_tokens_multiple_markers_and_nested_fences() {
+    let trailing_control = r#"{"path":"a.rs"}<|end|><|start|>assistant"#;
+    let parsed_end = r#"{"path":"a.rs"}"#.len();
+    let tool_hit =
+        detect_harmony_leak(trailing_control, HarmonySurface::ToolArg, Some(parsed_end)).unwrap();
+    assert_eq!(tool_hit.signals.len(), 2);
+    for signal in &tool_hit.signals {
+        assert!(signal.classes.contains(&HarmonySignalClass::HarmonyControl));
+        assert!(
+            signal
+                .classes
+                .contains(&HarmonySignalClass::TrailingPastParse)
+        );
+    }
+    assert_eq!(
+        detect_harmony_leak(trailing_control, HarmonySurface::ToolArg, None),
+        None
+    );
+    assert_eq!(
+        detect_harmony_leak(
+            r#"{"doc":"mentions <|end|> inside valid JSON"}"#,
+            HarmonySurface::ToolArg,
+            Some(43)
+        ),
+        None
+    );
+
+    let second_marker_has_channel = "prefix to=functions.a analysis to=functions.b";
+    let hit_second = detect_harmony_leak(
+        second_marker_has_channel,
+        HarmonySurface::AssistantText,
+        None,
+    )
+    .unwrap();
+    assert_eq!(hit_second.signals.len(), 1);
+    assert_eq!(hit_second.signals[0].text, "to=functions.b");
+    assert!(
+        hit_second.signals[0]
+            .classes
+            .contains(&HarmonySignalClass::ChannelWord)
+    );
+
+    let first_only_has_channel = "analysis to=functions.a unrelated to=functions.b";
+    let hit_first_only =
+        detect_harmony_leak(first_only_has_channel, HarmonySurface::AssistantText, None).unwrap();
+    assert_eq!(hit_first_only.signals.len(), 1);
+    assert_eq!(hit_first_only.signals[0].text, "to=functions.a");
+
+    assert_eq!(
+        detect_harmony_leak(
+            "```markdown\n~~~\n<|end|>\n~~~\n```",
+            HarmonySurface::AssistantText,
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        detect_harmony_leak(
+            "````markdown\n```\n<|end|>\n```\n````",
+            HarmonySurface::AssistantText,
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        detect_harmony_leak(
+            "```\n```not_closing\n<|end|>\n```",
+            HarmonySurface::AssistantText,
+            None
+        ),
+        None
+    );
+
+    // Single-line ```...``` has backticks in the info string and does not open a fenced block.
+    let after_inline_ticks = "```inline```\n<|start|>assistant";
+    let inline_hit =
+        detect_harmony_leak(after_inline_ticks, HarmonySurface::AssistantText, None).unwrap();
+    assert_eq!(inline_hit.signals[0].text, "<|start|>");
+}
+
+#[test]
+fn single_line_triple_backtick_inline_code_at_line_start_resumes_healing() {
+    let same_line = "```<think>literal</think>``` <think>real</think>visible";
+    let whole_same = heal_stream_text(same_line);
+    assert_eq!(whole_same.thinking_delta, "real");
+    assert_eq!(
+        whole_same.text_delta,
+        "```<think>literal</think>``` visible"
+    );
+    for step in [1, 2, 3, 5] {
+        assert_eq!(
+            heal_by_raw_bytes(same_line, step),
+            whole_same,
+            "step {step}"
+        );
+    }
+
+    let next_line = concat!(
+        "```<think>literal</think>```\n",
+        "<|channel|>analysis<|message|>thought<|end|>",
+        "ok<｜Assistant｜>!"
+    );
+    let whole_next = heal_stream_text(next_line);
+    assert_eq!(whole_next.thinking_delta, "thought");
+    assert_eq!(whole_next.text_delta, "```<think>literal</think>```\nok!");
+    for step in [1, 2, 3, 7] {
+        assert_eq!(
+            heal_by_raw_bytes(next_line, step),
+            whole_next,
+            "step {step}"
+        );
+    }
+
+    let four_ticks = "````a `b` <think>lit</think>````\n<think>healed</think>done";
+    let whole_four = heal_stream_text(four_ticks);
+    assert_eq!(whole_four.thinking_delta, "healed");
+    assert_eq!(
+        whole_four.text_delta,
+        "````a `b` <think>lit</think>````\ndone"
+    );
+    assert_eq!(heal_by_raw_bytes(four_ticks, 1), whole_four);
+}
