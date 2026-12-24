@@ -184,6 +184,10 @@ impl InboundInvocation {
                 ));
             }
         }
+        // Helper tasks that still hold a context handle must not wait for window credit or
+        // cancellation on a stream that is gone: their write deadline would tear down the whole
+        // connection.
+        self.context.cancel_notify.notify_waiters();
         inner.enqueue_control_nonblocking(terminal)
     }
 }
@@ -209,9 +213,6 @@ impl Drop for InboundInvocation {
             WireFaultCode::OutcomeUnknown,
             "the call handler stopped before it sent a result; it may have panicked",
         ));
-        // Helper tasks that still hold a context handle must not wait for window credit on a
-        // stream that is gone: their write deadline would tear down the whole connection.
-        self.context.cancel_notify.notify_waiters();
     }
 }
 

@@ -737,6 +737,87 @@ async fn a_full_control_queue_sends_a_fault() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn ending_an_invocation_wakes_blocked_helpers_without_closing_the_connection() {
+    for finish_normally in [false, true] {
+        let limits = WireLimits {
+            initial_stream_window_bytes: 1024,
+            stream_rx_queue_capacity: 4,
+            ..WireLimits::default()
+        };
+        let plugin_deadlines = WireDeadlines {
+            write_deadline: Duration::from_millis(150),
+            ..WireDeadlines::default()
+        };
+        let mut pair = Pair::connect(limits, WireDeadlines::default(), plugin_deadlines).await;
+
+        let call = pair.host.open_invocation(open_tool_list(0)).unwrap();
+        let sibling = pair.host.open_invocation(open_tool_list(0)).unwrap();
+        let invocation = pair.invocations.recv().await.unwrap();
+        let sibling_invocation = pair.invocations.recv().await.unwrap();
+        let ctx = invocation.context_handle();
+
+        // Fill the 1 KiB window (4 frames * 256-byte min charge) without the host draining `call`.
+        for _ in 0..4 {
+            ctx.send_data(chunk(1)).await.unwrap();
+        }
+
+        let send_ctx = ctx.clone();
+        let blocked_send = tokio::spawn(async move { send_ctx.send_data(chunk(1)).await });
+        let cancel_ctx = ctx.clone();
+        let blocked_cancel = tokio::spawn(async move { cancel_ctx.cancelled().await });
+
+        // Let both helpers register their notifications and park before ending the stream.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!blocked_send.is_finished());
+        assert!(!blocked_cancel.is_finished());
+
+        if finish_normally {
+            invocation.finish(raw_finish(b"done")).await.unwrap();
+        } else {
+            invocation
+                .fail(WireFaultCode::InternalError, "ended locally")
+                .unwrap();
+        }
+
+        let send_result = tokio::time::timeout(Duration::from_millis(50), blocked_send)
+            .await
+            .expect("send_data helper must wake as soon as the stream ends")
+            .unwrap();
+        assert!(
+            matches!(send_result, Err(WireError::ConnectionClosed(_))),
+            "finish_normally={finish_normally}: {send_result:?}"
+        );
+        tokio::time::timeout(Duration::from_millis(50), blocked_cancel)
+            .await
+            .expect("cancelled() helper must wake as soon as the stream ends")
+            .unwrap();
+
+        // Advance well past `write_deadline` to prove no stale timer tears down the connection.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        pair.assert_open();
+
+        if finish_normally {
+            assert_eq!(call.wait_finish().await, Ok(raw_finish(b"done")));
+        } else {
+            assert!(matches!(
+                call.wait_finish().await,
+                Err(WireError::RemoteFault {
+                    code: WireFaultCode::InternalError,
+                    ..
+                })
+            ));
+        }
+
+        sibling_invocation
+            .finish(raw_finish(b"sibling ok"))
+            .await
+            .unwrap();
+        assert_eq!(sibling.wait_finish().await, Ok(raw_finish(b"sibling ok")));
+        pair.assert_serves_calls().await;
+    }
+}
+
 // ============================================================================
 // The same rules seen through the tool client and server
 // ============================================================================
