@@ -11,6 +11,19 @@ const SECS_PER_MINUTE: i64 = 60;
 const SECS_PER_HOUR: i64 = 3_600;
 const SECS_PER_DAY: i64 = 86_400;
 
+/// Reject non-HTAB ASCII control bytes (`< 0x20 && != '\t'`), DEL (`0x7F`), and non-ASCII bytes
+/// (including C1 controls such as `\u{0085}`), then trim RFC 9110 HTTP OWS (`SP` / `HTAB`).
+fn trim_http_header_value(header_value: &str) -> Option<&str> {
+    if header_value
+        .bytes()
+        .any(|byte| (byte < 0x20 && byte != b'\t') || byte >= 0x7F)
+    {
+        return None;
+    }
+    let trimmed = header_value.trim_matches([' ', '\t']);
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 /// Parse an HTTP `Retry-After` header value into a delay clamped to `max_delay` (and
 /// [`HARD_MAX_DELAY`]).
 ///
@@ -19,23 +32,14 @@ const SECS_PER_DAY: i64 = 86_400;
 /// - RFC 9110 §5.6.7 `IMF-fixdate` timestamps (e.g. `"Wed, 21 Oct 2015 07:28:00 GMT"`)
 ///
 /// Timestamps at or before `now_unix_ms` saturate to [`Duration::ZERO`]. Malformed values or
-/// values containing control characters return `None`.
+/// values containing non-HTAB control characters return `None`.
 pub fn parse_retry_after(
     header_value: &str,
     now_unix_ms: u64,
     max_delay: Duration,
 ) -> Option<Duration> {
     let cap = min_duration(max_delay, HARD_MAX_DELAY);
-    if header_value
-        .bytes()
-        .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
-    {
-        return None;
-    }
-    let trimmed = header_value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let trimmed = trim_http_header_value(header_value)?;
 
     if let Some(delta) = parse_delta_seconds(trimmed) {
         return Some(min_duration(delta, cap));
@@ -47,10 +51,12 @@ pub fn parse_retry_after(
 }
 
 /// Parse a millisecond `retry-after-ms` header value (e.g. Anthropic) clamped to `max_delay`.
+///
+/// Malformed values or values containing non-HTAB control characters return `None`.
 pub fn parse_retry_after_ms(header_value: &str, max_delay: Duration) -> Option<Duration> {
     let cap = min_duration(max_delay, HARD_MAX_DELAY);
-    let trimmed = header_value.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+    let trimmed = trim_http_header_value(header_value)?;
+    if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let millis = trimmed.parse::<u64>().unwrap_or(u64::MAX);
@@ -294,6 +300,11 @@ mod tests {
             "-5",
             "abc",
             "5\r\nX-Injected: 1",
+            "\x0c5",
+            "\x0b5",
+            "5\x7f",
+            "5\0",
+            "\u{0085}5",
             "Wed, 29 Feb 2023 00:00:00 GMT",
             "Wed, 31 Apr 2024 00:00:00 GMT",
             "Wed, 21 Oct 2015 24:00:00 GMT",
@@ -304,6 +315,48 @@ mod tests {
                 parse_retry_after(malformed, now_ms, cap),
                 None,
                 "expected None for {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_and_ms_reject_control_characters_and_allow_http_ows() {
+        let cap = Duration::from_secs(30);
+        let now_ms: u64 = 1_445_412_470_000;
+
+        assert_eq!(
+            parse_retry_after("\t5\t", now_ms, cap),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_retry_after_ms(" \t500\t ", cap),
+            Some(Duration::from_millis(500))
+        );
+
+        for injected in [
+            "",
+            "   ",
+            "500\r\n",
+            "500\r",
+            "500\n",
+            "\r\n500",
+            "\x0b500",
+            "\x0c500",
+            "500\x0c",
+            "500\x1b",
+            "500\x7f",
+            "500\0",
+            "\u{0085}500",
+        ] {
+            assert_eq!(
+                parse_retry_after_ms(injected, cap),
+                None,
+                "expected parse_retry_after_ms to reject {injected:?}"
+            );
+            assert_eq!(
+                parse_retry_after(injected, now_ms, cap),
+                None,
+                "expected parse_retry_after to reject {injected:?}"
             );
         }
     }

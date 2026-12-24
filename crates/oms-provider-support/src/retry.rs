@@ -142,7 +142,8 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Construct a bounded [`RetryPolicy`], clamping every field to its hard cap.
+    /// Construct a bounded [`RetryPolicy`], clamping every field to its hard cap and clamping
+    /// `base_delay` to `max_delay`.
     pub const fn new(
         max_attempts: u32,
         base_delay: Duration,
@@ -151,7 +152,10 @@ impl RetryPolicy {
         empty_completion_retries: u32,
     ) -> Self {
         let clamped_max_delay = min_duration(max_delay, HARD_MAX_DELAY);
-        let clamped_base = min_duration(base_delay, HARD_MAX_BASE_DELAY);
+        let clamped_base = min_duration(
+            min_duration(base_delay, HARD_MAX_BASE_DELAY),
+            clamped_max_delay,
+        );
         Self {
             max_attempts: clamp_u32(max_attempts, 1, HARD_MAX_ATTEMPTS),
             base_delay: clamped_base,
@@ -184,13 +188,18 @@ impl RetryPolicy {
 
     /// Set initial backoff base delay (clamped to `HARD_MAX_BASE_DELAY` and `max_delay`).
     pub const fn with_base_delay(mut self, base_delay: Duration) -> Self {
-        self.base_delay = min_duration(base_delay, HARD_MAX_BASE_DELAY);
+        self.base_delay = min_duration(
+            min_duration(base_delay, HARD_MAX_BASE_DELAY),
+            self.max_delay,
+        );
         self
     }
 
-    /// Set per-attempt delay ceiling (clamped to `HARD_MAX_DELAY`).
+    /// Set per-attempt delay ceiling (clamped to `HARD_MAX_DELAY`, also clamping `base_delay`
+    /// so `base_delay <= max_delay` always holds).
     pub const fn with_max_delay(mut self, max_delay: Duration) -> Self {
         self.max_delay = min_duration(max_delay, HARD_MAX_DELAY);
+        self.base_delay = min_duration(self.base_delay, self.max_delay);
         self
     }
 
@@ -217,7 +226,7 @@ impl RetryPolicy {
 
     /// Effective initial backoff delay (`<= max_delay()` and `<= HARD_MAX_BASE_DELAY`).
     pub const fn base_delay(&self) -> Duration {
-        min_duration(self.base_delay, self.max_delay)
+        self.base_delay
     }
 
     /// Maximum delay for a single retry wait (`<= HARD_MAX_DELAY`).
@@ -585,6 +594,30 @@ mod tests {
             .with_base_delay(Duration::from_secs(10))
             .with_max_delay(Duration::from_secs(2));
         assert_eq!(base_capped_by_max.base_delay(), Duration::from_secs(2));
+        let roundtripped_capped: RetryPolicy =
+            serde_json::from_str(&serde_json::to_string(&base_capped_by_max).unwrap()).unwrap();
+        assert_eq!(roundtripped_capped, base_capped_by_max);
+
+        let constructed_over_max = RetryPolicy::new(
+            4,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+            2,
+        );
+        assert_eq!(constructed_over_max.base_delay(), Duration::from_secs(2));
+        let roundtripped_new: RetryPolicy =
+            serde_json::from_str(&serde_json::to_string(&constructed_over_max).unwrap()).unwrap();
+        assert_eq!(roundtripped_new, constructed_over_max);
+
+        // Raising max_delay later must not resurrect an earlier unclamped base_delay.
+        let raised_after_clamp = RetryPolicy::default()
+            .with_max_delay(Duration::from_secs(2))
+            .with_base_delay(Duration::from_secs(10))
+            .with_max_delay(Duration::from_secs(10));
+        assert_eq!(raised_after_clamp.base_delay(), Duration::from_secs(2));
+        let shrunk_then_raised = base_capped_by_max.with_max_delay(Duration::from_secs(10));
+        assert_eq!(shrunk_then_raised.base_delay(), Duration::from_secs(2));
 
         let from_json: RetryPolicy = serde_json::from_str(
             r#"{"max_attempts":0,"base_delay_ms":99999999,"max_delay_ms":99999999,"max_total_wait_ms":99999999,"empty_completion_retries":99}"#,

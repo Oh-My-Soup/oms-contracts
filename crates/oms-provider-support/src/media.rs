@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use oms_contracts::{BlobRef, ContentDigest};
+use oms_contracts::BlobRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -20,8 +20,6 @@ pub const MAX_INLINE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// Canonical allowlisted inline raster image MIME types.
 pub const ALLOWED_IMAGE_MIME_TYPES: &[&str] =
     &["image/png", "image/jpeg", "image/webp", "image/gif"];
-
-const SHA256_BLOB_PREFIX: &str = "blob:sha256:";
 
 /// Allowlisted raster image MIME types permitted for inline provider wire encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -389,15 +387,59 @@ pub fn encode_image_data_uri(media_type: &str, bytes: &[u8]) -> Result<String, I
     EncodedImageBlock::from_bytes(media_type, bytes, None).map(|block| block.to_data_uri())
 }
 
+/// Outcome of resolving raw image bytes from an [`ImagePayloadResolver`] under an explicit byte
+/// ceiling (`CS-37`).
+///
+/// Implements a concise [`fmt::Debug`] that prints byte length rather than dumping megabytes of
+/// raw image payload bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ImagePayloadLookup {
+    /// Raw image bytes resolved within `max_bytes`.
+    Found(Vec<u8>),
+    /// Blob is absent or unauthorized for the active request scope.
+    Missing,
+    /// Blob exists but exceeds `max_bytes` (rejected prior to allocating the full payload).
+    TooLarge {
+        /// Observed payload size in bytes (exact size or `max_bytes + 1` when bounded streaming
+        /// stops early).
+        byte_len: usize,
+    },
+}
+
+impl fmt::Debug for ImagePayloadLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Found(bytes) => f
+                .debug_struct("Found")
+                .field("byte_len", &bytes.len())
+                .finish(),
+            Self::Missing => f.write_str("Missing"),
+            Self::TooLarge { byte_len } => f
+                .debug_struct("TooLarge")
+                .field("byte_len", byte_len)
+                .finish(),
+        }
+    }
+}
+
 /// Resolver loading raw bytes for canonical [`oms_contracts::ContentBlock::ImageRef`] blocks.
 ///
 /// Providers accept an optional `&dyn ImagePayloadResolver` so canonical image references are
 /// resolved and wire-encoded natively instead of being downgraded to placeholder text.
 pub trait ImagePayloadResolver: Send + Sync {
-    /// Load raw image bytes for `blob_ref` with declared `media_type`.
+    /// Load raw image bytes for `blob_ref` with declared `media_type`, enforcing `max_bytes`
+    /// before reading or allocating the full payload (`CS-37`).
     ///
-    /// Returns `None` when the blob is absent or unauthorized for the active request scope.
-    fn resolve_image_bytes(&self, blob_ref: &BlobRef, media_type: &str) -> Option<Vec<u8>>;
+    /// Implementations backed by disk or blob storage should inspect size metadata or cap reads
+    /// to `max_bytes + 1` bytes and return [`ImagePayloadLookup::TooLarge`] instead of reading an
+    /// oversized payload into memory. Returns [`ImagePayloadLookup::Missing`] when the blob is
+    /// absent or unauthorized for the active request scope.
+    fn resolve_image_bytes(
+        &self,
+        blob_ref: &BlobRef,
+        media_type: &str,
+        max_bytes: usize,
+    ) -> ImagePayloadLookup;
 }
 
 /// Simple in-memory [`ImagePayloadResolver`] keyed by [`BlobRef`] for hosts and unit tests.
@@ -434,8 +476,21 @@ impl InMemoryImagePayloadResolver {
 }
 
 impl ImagePayloadResolver for InMemoryImagePayloadResolver {
-    fn resolve_image_bytes(&self, blob_ref: &BlobRef, _media_type: &str) -> Option<Vec<u8>> {
-        self.blobs.get(blob_ref).cloned()
+    fn resolve_image_bytes(
+        &self,
+        blob_ref: &BlobRef,
+        _media_type: &str,
+        max_bytes: usize,
+    ) -> ImagePayloadLookup {
+        let Some(bytes) = self.blobs.get(blob_ref) else {
+            return ImagePayloadLookup::Missing;
+        };
+        if bytes.len() > max_bytes {
+            return ImagePayloadLookup::TooLarge {
+                byte_len: bytes.len(),
+            };
+        }
+        ImagePayloadLookup::Found(bytes.clone())
     }
 }
 
@@ -460,8 +515,9 @@ pub fn resolve_and_encode_image_ref(
 /// Variant of [`resolve_and_encode_image_ref`] with a caller-specified byte cap (clamped to
 /// [`MAX_INLINE_IMAGE_BYTES`]).
 ///
-/// Validates `media_type` fail-closed **before** calling `resolver` so disallowed media types
-/// never trigger blob I/O.
+/// Validates `media_type` fail-closed **before** calling `resolver` and forwards the clamped
+/// byte limit to [`ImagePayloadResolver::resolve_image_bytes`] so store-backed resolvers can
+/// reject oversized blobs prior to reading or allocating them (`CS-34`, `CS-37`).
 pub fn resolve_and_encode_image_ref_with_limit(
     blob_ref: &BlobRef,
     media_type: &str,
@@ -472,11 +528,21 @@ pub fn resolve_and_encode_image_ref_with_limit(
     let parsed_mime = AllowedImageMime::parse(media_type)?;
     let effective_limit = max_bytes.min(MAX_INLINE_IMAGE_BYTES);
 
-    let Some(bytes) = resolver.resolve_image_bytes(blob_ref, parsed_mime.as_mime_str()) else {
-        return Err(ImageEncodeError::MissingPayload {
-            blob_ref: blob_ref.clone(),
-        });
-    };
+    let bytes =
+        match resolver.resolve_image_bytes(blob_ref, parsed_mime.as_mime_str(), effective_limit) {
+            ImagePayloadLookup::Found(bytes) => bytes,
+            ImagePayloadLookup::Missing => {
+                return Err(ImageEncodeError::MissingPayload {
+                    blob_ref: blob_ref.clone(),
+                });
+            }
+            ImagePayloadLookup::TooLarge { byte_len } => {
+                return Err(ImageEncodeError::PayloadTooLarge {
+                    byte_len,
+                    max_bytes: effective_limit,
+                });
+            }
+        };
 
     if bytes.is_empty() {
         return Err(ImageEncodeError::EmptyPayload {
@@ -490,16 +556,9 @@ pub fn resolve_and_encode_image_ref_with_limit(
         });
     }
 
-    if let Some(expected_hex) = blob_ref.as_str().strip_prefix(SHA256_BLOB_PREFIX) {
-        let actual = ContentDigest::sha256_of(&bytes);
-        if actual.as_hex() != expected_hex {
-            return Err(ImageEncodeError::DigestMismatch(ReplayDigestMismatch {
-                blob_ref: blob_ref.clone(),
-                expected: expected_hex.to_owned(),
-                actual: actual.as_hex().to_owned(),
-            }));
-        }
-    }
+    blob_ref
+        .verify_sha256_bytes(&bytes)
+        .map_err(ReplayDigestMismatch::from)?;
 
     Ok(EncodedImageBlock {
         media_type: parsed_mime,
@@ -513,16 +572,38 @@ pub fn resolve_and_encode_image_ref_with_limit(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use oms_contracts::ContentDigest;
+
     use super::*;
 
     struct CountingResolver {
         calls: AtomicUsize,
+        last_limit: AtomicUsize,
     }
 
     impl ImagePayloadResolver for CountingResolver {
-        fn resolve_image_bytes(&self, _blob_ref: &BlobRef, _media_type: &str) -> Option<Vec<u8>> {
+        fn resolve_image_bytes(
+            &self,
+            _blob_ref: &BlobRef,
+            _media_type: &str,
+            max_bytes: usize,
+        ) -> ImagePayloadLookup {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            Some(vec![1, 2, 3])
+            self.last_limit.store(max_bytes, Ordering::Relaxed);
+            ImagePayloadLookup::Found(vec![1, 2, 3])
+        }
+    }
+
+    struct IgnoringLimitResolver;
+
+    impl ImagePayloadResolver for IgnoringLimitResolver {
+        fn resolve_image_bytes(
+            &self,
+            _blob_ref: &BlobRef,
+            _media_type: &str,
+            _max_bytes: usize,
+        ) -> ImagePayloadLookup {
+            ImagePayloadLookup::Found(vec![7u8; 64])
         }
     }
 
@@ -700,6 +781,7 @@ mod tests {
     fn resolver_validates_mime_before_lookup_and_verifies_sha256_digests() {
         let counter = CountingResolver {
             calls: AtomicUsize::new(0),
+            last_limit: AtomicUsize::new(0),
         };
         let bad_ref = BlobRef::new("blob:svg").unwrap();
         assert!(matches!(
@@ -708,9 +790,20 @@ mod tests {
         ));
         assert_eq!(counter.calls.load(Ordering::Relaxed), 0);
 
+        // Effective limit passed to resolver is clamped to MAX_INLINE_IMAGE_BYTES.
+        let ok_ref = BlobRef::new("blob:ok").unwrap();
+        resolve_and_encode_image_ref_with_limit(&ok_ref, "image/png", &counter, usize::MAX, None)
+            .unwrap();
+        assert_eq!(
+            counter.last_limit.load(Ordering::Relaxed),
+            MAX_INLINE_IMAGE_BYTES
+        );
+        resolve_and_encode_image_ref_with_limit(&ok_ref, "image/png", &counter, 16, None).unwrap();
+        assert_eq!(counter.last_limit.load(Ordering::Relaxed), 16);
+
         let payload = b"jpeg-bytes".to_vec();
         let digest = ContentDigest::sha256_of(&payload);
-        let blob_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).unwrap();
+        let blob_ref = BlobRef::from_sha256_digest(&digest);
         let mut resolver = InMemoryImagePayloadResolver::new();
         assert!(resolver.is_empty());
         resolver.insert(blob_ref.clone(), payload);
@@ -726,6 +819,34 @@ mod tests {
         .unwrap();
         assert_eq!(encoded.media_type(), AllowedImageMime::Jpeg);
         assert_eq!(encoded.detail(), Some(ImageDetail::Low));
+
+        // Oversized payload is rejected directly by the resolver under effective_limit.
+        let lookup = resolver.resolve_image_bytes(&blob_ref, "image/jpeg", 10);
+        let lookup_debug = format!("{lookup:?}");
+        assert!(lookup_debug.contains("byte_len: 10"));
+        assert!(!lookup_debug.contains("106, 112"));
+        assert_eq!(
+            resolve_and_encode_image_ref_with_limit(&blob_ref, "image/jpeg", &resolver, 4, None),
+            Err(ImageEncodeError::PayloadTooLarge {
+                byte_len: 10,
+                max_bytes: 4,
+            })
+        );
+
+        // Even if a custom resolver ignores max_bytes, defense-in-depth rejects oversized bytes.
+        assert_eq!(
+            resolve_and_encode_image_ref_with_limit(
+                &ok_ref,
+                "image/png",
+                &IgnoringLimitResolver,
+                16,
+                None
+            ),
+            Err(ImageEncodeError::PayloadTooLarge {
+                byte_len: 64,
+                max_bytes: 16,
+            })
+        );
 
         // Tampered payload fails SHA-256 verification fail-closed.
         resolver.insert(blob_ref.clone(), b"tampered".to_vec());

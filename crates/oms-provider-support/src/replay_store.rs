@@ -5,10 +5,8 @@ use std::{
     sync::{PoisonError, RwLock, RwLockReadGuard},
 };
 
-use oms_contracts::{BlobRef, ContentDigest, ContractError};
+use oms_contracts::{BlobDigestMismatch, BlobRef, ContentDigest, ContractError};
 use thiserror::Error;
-
-const SHA256_BLOB_PREFIX: &str = "blob:sha256:";
 
 /// Content-addressed blob store used to persist and resolve immutable
 /// [`oms_contracts::ReplayAttachment`] payloads referenced by [`BlobRef`].
@@ -70,6 +68,16 @@ pub struct ReplayDigestMismatch {
     pub actual: String,
 }
 
+impl From<BlobDigestMismatch> for ReplayDigestMismatch {
+    fn from(mismatch: BlobDigestMismatch) -> Self {
+        Self {
+            blob_ref: mismatch.blob_ref,
+            expected: mismatch.expected,
+            actual: mismatch.actual.as_hex().to_owned(),
+        }
+    }
+}
+
 /// Content-address raw payload bytes with SHA-256 (`blob:sha256:<hex>`) and persist them
 /// in `store` (if provided).
 pub fn store_verified_payload(
@@ -77,7 +85,7 @@ pub fn store_verified_payload(
     bytes: Vec<u8>,
 ) -> Result<BlobRef, ContractError> {
     let digest = ContentDigest::sha256_of(&bytes);
-    let blob_ref = BlobRef::new(format!("{SHA256_BLOB_PREFIX}{}", digest.as_hex()))?;
+    let blob_ref = BlobRef::from_sha256_digest(&digest);
     if let Some(payload_store) = store {
         payload_store.store_bytes(blob_ref.clone(), bytes);
     }
@@ -93,16 +101,7 @@ pub fn load_verified_payload(
     let Some(bytes) = store.load_bytes(blob_ref) else {
         return Ok(None);
     };
-    if let Some(expected_hex) = blob_ref.as_str().strip_prefix(SHA256_BLOB_PREFIX) {
-        let actual = ContentDigest::sha256_of(&bytes);
-        if actual.as_hex() != expected_hex {
-            return Err(ReplayDigestMismatch {
-                blob_ref: blob_ref.clone(),
-                expected: expected_hex.to_owned(),
-                actual: actual.as_hex().to_owned(),
-            });
-        }
-    }
+    blob_ref.verify_sha256_bytes(&bytes)?;
     Ok(Some(bytes))
 }
 
@@ -132,5 +131,9 @@ mod tests {
 
         let missing = store_verified_payload(None, b"other".to_vec()).unwrap();
         assert_eq!(load_verified_payload(&store, &missing), Ok(None));
+
+        let malformed = BlobRef::new("blob:sha256:not-hex").unwrap();
+        store.store_bytes(malformed.clone(), b"payload".to_vec());
+        assert!(load_verified_payload(&store, &malformed).is_err());
     }
 }

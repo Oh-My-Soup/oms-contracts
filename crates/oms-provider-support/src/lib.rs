@@ -42,9 +42,9 @@ pub use instructions::{join_instructions, plain_text};
 pub use logical_call_ids::{LogicalCallIdAllocator, LogicalCallIdsExhausted};
 pub use media::{
     ALLOWED_IMAGE_MIME_TYPES, AllowedImageMime, EncodedImageBlock, ImageDetail, ImageEncodeError,
-    ImagePayloadResolver, InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, encode_base64,
-    encode_image_data_uri, resolve_and_encode_image_ref, resolve_and_encode_image_ref_with_limit,
-    validate_image_media_type,
+    ImagePayloadLookup, ImagePayloadResolver, InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES,
+    encode_base64, encode_image_data_uri, resolve_and_encode_image_ref,
+    resolve_and_encode_image_ref_with_limit, validate_image_media_type,
 };
 pub use model_rules::{ModelRule, find_model_rule};
 pub use projection_constraints::ProjectionOutline;
