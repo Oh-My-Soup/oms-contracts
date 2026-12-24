@@ -20,7 +20,9 @@ pub mod replay_store;
 pub mod retry;
 pub mod scrub;
 pub mod sse;
+pub mod stream_heal;
 pub mod think_tags;
+pub mod thinking_loop;
 pub mod token_estimate;
 pub mod token_usage;
 pub mod tool_results;
@@ -71,8 +73,27 @@ pub use sse::{
     MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseBodyError, SseDecoder, SseFrame, SseFrames,
     SseUtf8Error, is_sse_response, read_sse_body,
 };
+pub use stream_heal::{
+    DsmlHealMode, HarmonyLeakDetection, HarmonySignal, HarmonySignalClass, HarmonySurface,
+    StreamHealChunk, StreamHealConfig, StreamMarkupHealer, detect_harmony_leak,
+    escape_harmony_control_tokens, escape_harmony_control_tokens_in_json, heal_stream_text,
+    strip_dsml_argument_leak, strip_dsml_tool_markup,
+};
 pub use think_tags::{
     ThinkSplitChunk, ThinkTagStreamSplitter, ThinkingCallback, strip_leading_think_tags,
+};
+pub use thinking_loop::{
+    DEFAULT_EXACT_CHECK_STRIDE_BYTES, DEFAULT_EXACT_LONG_MIN_REPEATED_BYTES,
+    DEFAULT_EXACT_LONG_MIN_REPEATS, DEFAULT_EXACT_MAX_UNIT_BYTES,
+    DEFAULT_EXACT_PUNCTUATION_MIN_REPEATED_BYTES, DEFAULT_EXACT_SHORT_MAX_UNIT_BYTES,
+    DEFAULT_EXACT_SHORT_MIN_REPEATED_BYTES, DEFAULT_EXACT_SHORT_MIN_REPEATS,
+    DEFAULT_LEX_NOVELTY_WINDOW, DEFAULT_LEX_STALL_MIN_RUN, DEFAULT_LEX_STALL_NOVELTY_FLOOR_BPS,
+    DEFAULT_SEGMENT_MAX_BYTES, DEFAULT_SEGMENT_MIN_CLUSTER, DEFAULT_SEGMENT_MIN_COUNT,
+    DEFAULT_SEGMENT_MIN_NORMALIZED_BYTES, DEFAULT_SEGMENT_SIMILARITY_BPS, DEFAULT_SEGMENT_WINDOW,
+    DEFAULT_TAIL_WINDOW_BYTES, HARD_MAX_EXACT_UNIT_BYTES, HARD_MAX_LEX_NOVELTY_WINDOW,
+    HARD_MAX_REPEAT_THRESHOLD, HARD_MAX_SEGMENT_BYTES, HARD_MAX_SEGMENT_WINDOW,
+    HARD_MAX_TAIL_WINDOW_BYTES, ThinkingLoopConfig, ThinkingLoopDetection, ThinkingLoopDetector,
+    ThinkingLoopKind,
 };
 pub use token_estimate::estimate_plan_tokens;
 pub use token_usage::parse_chat_token_usage;
