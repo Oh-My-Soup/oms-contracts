@@ -262,6 +262,73 @@ define_bounded_string_id!(
     "idempotency_key"
 );
 
+/// Validated bounded identifier for a [`crate::SessionNote`].
+///
+/// Enforces non-empty UTF-8 text of at most [`MAX_BOUNDED_ID_LEN`] bytes with no leading or
+/// trailing whitespace and no ASCII control or NUL bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct SessionNoteId(String);
+
+impl SessionNoteId {
+    /// Validate and construct a bounded [`SessionNoteId`].
+    pub fn new(value: impl Into<String>) -> Result<Self, ContractError> {
+        let id = value.into();
+        if id.is_empty() {
+            return Err(ContractError::InvalidIdentifier {
+                field: "session_note_id",
+                reason: "must not be empty".to_owned(),
+            });
+        }
+        if id.len() > MAX_BOUNDED_ID_LEN {
+            return Err(ContractError::InvalidIdentifier {
+                field: "session_note_id",
+                reason: format!("length {} exceeds max {MAX_BOUNDED_ID_LEN}", id.len()),
+            });
+        }
+        if id.trim() != id {
+            return Err(ContractError::InvalidIdentifier {
+                field: "session_note_id",
+                reason: "must not have leading or trailing whitespace".to_owned(),
+            });
+        }
+        if id.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+            return Err(ContractError::InvalidIdentifier {
+                field: "session_note_id",
+                reason: "must not contain NUL or ASCII control characters".to_owned(),
+            });
+        }
+        Ok(Self(id))
+    }
+
+    /// Borrow the underlying identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SessionNoteId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionNoteId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for SessionNoteId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A content-addressed `blob:sha256:<hex>` payload did not match the digest encoded in its
 /// [`BlobRef`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

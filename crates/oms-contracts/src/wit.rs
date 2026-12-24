@@ -46,3 +46,15 @@ pub const MAX_STOP_SEQUENCE_BYTES: usize = 256;
 
 /// Maximum byte length of a custom [`crate::ModelRoleSlug`].
 pub const MAX_MODEL_ROLE_SLUG_LEN: usize = 64;
+
+/// Maximum number of [`crate::SessionNote`] entries retained per session snapshot.
+pub const MAX_SESSION_NOTES: usize = 64;
+
+/// Maximum byte length of a single [`crate::SessionNote`] body.
+pub const MAX_SESSION_NOTE_BODY_BYTES: usize = 16 * 1024;
+
+/// Maximum byte length of a [`crate::ModelPresetName`].
+pub const MAX_MODEL_PRESET_NAME_LEN: usize = 64;
+
+/// Maximum byte length of a model identifier string in a [`crate::ModelPreset`].
+pub const MAX_MODEL_ID_LEN: usize = 256;
