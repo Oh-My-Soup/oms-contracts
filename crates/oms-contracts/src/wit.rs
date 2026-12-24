@@ -37,3 +37,12 @@ pub const MAX_DIR_ENTRIES_PER_REPLY: usize = 16 * 1024;
 
 /// Maximum number of replay attachments attached to a single provider request plan.
 pub const MAX_REPLAY_ATTACHMENTS: usize = 128;
+
+/// Maximum number of stop sequences permitted in [`crate::SamplingParams`].
+pub const MAX_STOP_SEQUENCES: usize = 16;
+
+/// Maximum byte length of a single stop sequence in [`crate::SamplingParams`].
+pub const MAX_STOP_SEQUENCE_BYTES: usize = 256;
+
+/// Maximum byte length of a custom [`crate::ModelRoleSlug`].
+pub const MAX_MODEL_ROLE_SLUG_LEN: usize = 64;

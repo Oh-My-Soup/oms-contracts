@@ -25,6 +25,10 @@ pub enum ContractError {
     #[error("invalid identifier `{field}`: {reason}")]
     InvalidIdentifier { field: &'static str, reason: String },
 
+    /// Model or request parameter failed domain validation.
+    #[error("invalid parameter `{field}`: {reason}")]
+    InvalidParameter { field: &'static str, reason: String },
+
     /// Module manifest validation failed.
     #[error("invalid module manifest: {0}")]
     InvalidManifest(String),

@@ -20,6 +20,7 @@ use crate::{
         SessionId, TurnId,
     },
     memory::InjectionReceipt,
+    model::{ModelRequestOptions, ProviderRequestEnvelope},
     tool::{ToolDescriptor, ToolOutput},
 };
 
@@ -278,6 +279,14 @@ pub struct ProviderRequestPlan {
     pub prefix_fingerprint: Option<PromptPrefixFingerprint>,
     pub authorization_domain: AuthorizationDomain,
     pub plan_digest: ContentDigest,
+}
+
+impl ProviderRequestPlan {
+    /// Pair this frozen request plan with additive [`ModelRequestOptions`] without
+    /// altering existing [`ProviderRequestPlan`] struct-literal call sites.
+    pub const fn with_options(self, options: ModelRequestOptions) -> ProviderRequestEnvelope {
+        ProviderRequestEnvelope::new(self, options)
+    }
 }
 
 /// Token usage accounting reported by a provider turn.
