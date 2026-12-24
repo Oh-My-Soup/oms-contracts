@@ -171,6 +171,118 @@ pub fn authorize_fs_list(
     false
 }
 
+/// Whether one of `granted_capabilities` allows inspecting metadata (`fs_stat`) for `req_path`.
+pub fn authorize_fs_stat(
+    granted_capabilities: &[CapabilitySpec],
+    req_root: &ResourceHandleId,
+    req_path: &RelativeResourcePath,
+) -> bool {
+    for cap in granted_capabilities {
+        let CapabilitySpec::FsRead {
+            root_handle,
+            subpath,
+            constraints,
+        } = cap
+        else {
+            continue;
+        };
+
+        if root_handle != req_root {
+            continue;
+        }
+
+        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
+            continue;
+        };
+
+        if !constraints.allow_subdirectories && rel_below.contains('/') {
+            continue;
+        }
+
+        return true;
+    }
+    false
+}
+
+/// Whether one of `granted_capabilities` allows running a glob search (`fs_glob`) anchored at
+/// `req_path`.
+///
+/// Requires `allow_list_dir`, and requires `allow_subdirectories` whenever `recursive` is `true`
+/// or `req_path` descends below the granted `subpath`.
+pub fn authorize_fs_glob(
+    granted_capabilities: &[CapabilitySpec],
+    req_root: &ResourceHandleId,
+    req_path: &RelativeResourcePath,
+    recursive: bool,
+) -> bool {
+    for cap in granted_capabilities {
+        let CapabilitySpec::FsRead {
+            root_handle,
+            subpath,
+            constraints,
+        } = cap
+        else {
+            continue;
+        };
+
+        if root_handle != req_root || !constraints.allow_list_dir {
+            continue;
+        }
+
+        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
+            continue;
+        };
+
+        if !constraints.allow_subdirectories && (recursive || !rel_below.is_empty()) {
+            continue;
+        }
+
+        return true;
+    }
+    false
+}
+
+/// Whether one of `granted_capabilities` allows content search (`fs_grep`) anchored at `req_path`.
+///
+/// Recursive searches require both `allow_list_dir` and `allow_subdirectories`; non-recursive
+/// searches require `req_path` within `subpath` (respecting `allow_subdirectories`).
+pub fn authorize_fs_grep(
+    granted_capabilities: &[CapabilitySpec],
+    req_root: &ResourceHandleId,
+    req_path: &RelativeResourcePath,
+    recursive: bool,
+) -> bool {
+    for cap in granted_capabilities {
+        let CapabilitySpec::FsRead {
+            root_handle,
+            subpath,
+            constraints,
+        } = cap
+        else {
+            continue;
+        };
+
+        if root_handle != req_root {
+            continue;
+        }
+
+        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
+            continue;
+        };
+
+        if recursive && (!constraints.allow_list_dir || !constraints.allow_subdirectories) {
+            continue;
+        }
+
+        if !constraints.allow_subdirectories && rel_below.contains('/') {
+            continue;
+        }
+
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use oms_contracts::FsConstraints;
@@ -238,5 +350,43 @@ mod tests {
             scrub_stale_epoch(missing.clone()),
             (missing, "not found: policy_epoch.txt".to_owned())
         );
+    }
+
+    #[test]
+    fn stat_glob_and_grep_grants_enforce_prefix_list_and_depth_bounds() {
+        let root = ResourceHandleId::new("workspace").unwrap();
+        let shallow_no_list = grant(
+            "src",
+            FsConstraints {
+                allow_list_dir: false,
+                allow_subdirectories: false,
+                ..FsConstraints::default()
+            },
+        );
+        let src_file = RelativeResourcePath::parse("src/lib.rs").unwrap();
+        let nested_file = RelativeResourcePath::parse("src/sub/mod.rs").unwrap();
+        let src_dir = RelativeResourcePath::parse("src").unwrap();
+        let outside = RelativeResourcePath::parse("other/lib.rs").unwrap();
+
+        assert!(authorize_fs_stat(&shallow_no_list, &root, &src_file));
+        assert!(!authorize_fs_stat(&shallow_no_list, &root, &nested_file));
+        assert!(!authorize_fs_stat(&shallow_no_list, &root, &outside));
+
+        assert!(!authorize_fs_glob(&shallow_no_list, &root, &src_dir, false));
+        assert!(authorize_fs_grep(&shallow_no_list, &root, &src_file, false));
+        assert!(!authorize_fs_grep(&shallow_no_list, &root, &src_dir, true));
+
+        let recursive_grant = grant(
+            "src",
+            FsConstraints {
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                ..FsConstraints::default()
+            },
+        );
+        assert!(authorize_fs_glob(&recursive_grant, &root, &src_dir, true));
+        assert!(authorize_fs_grep(&recursive_grant, &root, &src_dir, true));
+        assert!(!authorize_fs_glob(&recursive_grant, &root, &outside, true));
+        assert!(!authorize_fs_grep(&recursive_grant, &root, &outside, true));
     }
 }

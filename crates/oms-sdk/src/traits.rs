@@ -1,117 +1,28 @@
 //! Async Rust traits for all 6 OMS v2 modular slots plus host security brokers
 //! (RFC-0001 §4.1, §4.3, §4.4).
 
+mod host_fs;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalDecision, ApprovalRequest, BlobRef, BranchId, CanonicalMessage, CapabilityEpoch,
-    CapabilitySpec, ConflictFootprint, ContentDigest, ExecutionContextScope, HttpBrokerRequest,
-    HttpBrokerResponse, JournalEntry, LeaseEpoch, LogicalCallId, MiddlewareProposal,
-    ModuleIdentity, PolicyEpoch, ProjectionConstraints, PromptContribution, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult, RelativeResourcePath, ResourceHandleId,
-    RetentionRecord, SessionHeader, SessionId, StorageFence, ToolDescriptor, ToolInvocation,
-    ToolOutput, ToolProgressUpdate, TrajectoryEvent,
+    ApprovalDecision, ApprovalRequest, BlobRef, BranchId, CanonicalMessage, CapabilitySpec,
+    ConflictFootprint, ContentDigest, ExecutionContextScope, HttpBrokerRequest, HttpBrokerResponse,
+    JournalEntry, LogicalCallId, MiddlewareProposal, ModelRequestOptions, ModuleIdentity,
+    ProjectionConstraints, PromptContribution, ProviderEvent, ProviderRequestPlan,
+    ProviderTurnResult, RetentionRecord, SessionHeader, SessionId, StorageFence, ToolDescriptor,
+    ToolInvocation, ToolOutput, ToolProgressUpdate, TrajectoryEvent,
 };
-use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
+pub use self::host_fs::{
+    HostFsDirEntry, HostFsEntryKind, HostFsGlobEntry, HostFsGlobRequest, HostFsGlobResponse,
+    HostFsGrepMatch, HostFsGrepRequest, HostFsGrepResponse, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, HostFsRemoveRequest, HostFsRenameRequest,
+    HostFsStatRequest, HostFsStatResponse, HostFsWriteRequest, HostFsWriteResponse,
+};
 use crate::error::SdkError;
-
-// ============================================================================
-// Brokered Filesystem Callback DTOs (Opaque Handle + Validated Relative Path)
-// ============================================================================
-
-/// Brokered filesystem read request routed through [`HostCapProxy`].
-///
-/// Uses an opaque [`ResourceHandleId`] + lexically validated [`RelativeResourcePath`]
-/// rather than raw OS paths, plus fencing epochs revalidated by the broker before I/O.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsReadRequest {
-    pub root_handle: ResourceHandleId,
-    pub relative_path: RelativeResourcePath,
-    pub offset: u64,
-    pub max_bytes: u32,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-/// Brokered filesystem read response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsReadResponse {
-    pub content: Vec<u8>,
-    pub eof: bool,
-    pub total_size: u64,
-}
-
-/// Brokered filesystem directory listing request routed through [`HostCapProxy`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsListRequest {
-    pub root_handle: ResourceHandleId,
-    pub relative_path: RelativeResourcePath,
-    pub max_entries: u32,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-/// Single entry returned by [`HostCapProxy::fs_list`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsDirEntry {
-    pub name: String,
-    pub is_dir: bool,
-    pub byte_size: u64,
-}
-
-/// Brokered filesystem directory listing response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsListResponse {
-    pub entries: Vec<HostFsDirEntry>,
-    pub truncated: bool,
-}
-
-/// Brokered atomic filesystem write request routed through [`HostCapProxy`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsWriteRequest {
-    pub root_handle: ResourceHandleId,
-    pub relative_path: RelativeResourcePath,
-    pub content: Vec<u8>,
-    pub create_parents: bool,
-    pub overwrite: bool,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-/// Brokered filesystem write response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsWriteResponse {
-    pub bytes_written: u64,
-}
-
-/// Brokered filesystem regular-file removal request routed through [`HostCapProxy`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsRemoveRequest {
-    pub root_handle: ResourceHandleId,
-    pub relative_path: RelativeResourcePath,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-/// Brokered filesystem atomic regular-file rename/move request routed through [`HostCapProxy`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsRenameRequest {
-    pub root_handle: ResourceHandleId,
-    pub from_path: RelativeResourcePath,
-    pub to_path: RelativeResourcePath,
-    pub create_parents: bool,
-    pub overwrite: bool,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
 
 // ============================================================================
 // Tool Execution Context Helpers (Cooperative Cancel + Flow-Controlled Progress)
@@ -363,6 +274,21 @@ pub trait Provider: Send + Sync {
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError>;
+
+    /// Execute a streaming provider turn over a frozen [`ProviderRequestPlan`] with
+    /// additive [`ModelRequestOptions`] (service tier, cache retention, sampling controls).
+    ///
+    /// Default implementation validates `options` fail-closed and delegates to
+    /// [`Self::stream_turn`] so existing providers remain 100% backwards-compatible.
+    async fn stream_turn_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        options.validate()?;
+        self.stream_turn(plan, event_tx).await
+    }
 }
 
 /// Slot 2 (`oms.memory`): Retrieval memory & retention backend.
@@ -542,6 +468,33 @@ pub trait HostCapProxy: Send + Sync {
             "fs_rename is not supported by this read-only HostCapProxy".into(),
         ))
     }
+
+    /// Retrieve metadata (`stat`) for a path beneath an authorized root handle.
+    ///
+    /// Default implementation fails closed with [`SdkError::CapabilityDenied`].
+    async fn fs_stat(&self, _req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_stat is not supported by this HostCapProxy".into(),
+        ))
+    }
+
+    /// Search for paths matching a glob pattern beneath an authorized root handle.
+    ///
+    /// Default implementation fails closed with [`SdkError::CapabilityDenied`].
+    async fn fs_glob(&self, _req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_glob is not supported by this HostCapProxy".into(),
+        ))
+    }
+
+    /// Search regular file contents beneath an authorized root handle.
+    ///
+    /// Default implementation fails closed with [`SdkError::CapabilityDenied`].
+    async fn fs_grep(&self, _req: HostFsGrepRequest) -> Result<HostFsGrepResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_grep is not supported by this HostCapProxy".into(),
+        ))
+    }
 }
 
 /// Host capability proxy that denies every call with the same reason, for code that must run
@@ -577,6 +530,18 @@ impl HostCapProxy for DenyAllHostCapProxy {
     }
 
     async fn fs_rename(&self, _req: HostFsRenameRequest) -> Result<(), SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_stat(&self, _req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_glob(&self, _req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_grep(&self, _req: HostFsGrepRequest) -> Result<HostFsGrepResponse, SdkError> {
         Err(SdkError::CapabilityDenied(self.reason.to_owned()))
     }
 }
@@ -635,4 +600,166 @@ pub trait HttpCredentialBroker: Send + Sync {
 #[async_trait]
 pub trait TrustedApprovalChannel: Send + Sync {
     async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{
+        AttemptId, AuthorizationDomain, CacheRetention, CapabilityEpoch, LeaseEpoch, PolicyEpoch,
+        ProviderFinishReason, RelativeResourcePath, ResourceHandleId, RunId, SamplingParams,
+        ServiceTier, TokenUsage, TurnId,
+    };
+
+    use super::*;
+
+    struct MinimalReadOnlyProxy;
+
+    #[async_trait]
+    impl HostCapProxy for MinimalReadOnlyProxy {
+        async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+            Ok(HostFsReadResponse {
+                content: Vec::new(),
+                eof: true,
+                total_size: 0,
+            })
+        }
+
+        async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+            Ok(HostFsListResponse {
+                entries: Vec::new(),
+                truncated: false,
+            })
+        }
+    }
+
+    struct StubProvider;
+
+    #[async_trait]
+    impl Provider for StubProvider {
+        fn provider_id(&self) -> &'static str {
+            "stub"
+        }
+
+        async fn projection_constraints(
+            &self,
+            _plan: &ProviderRequestPlan,
+        ) -> Result<ProjectionConstraints, SdkError> {
+            Ok(ProjectionConstraints::default())
+        }
+
+        async fn stream_turn(
+            &self,
+            _plan: ProviderRequestPlan,
+            _event_tx: mpsc::Sender<ProviderEvent>,
+        ) -> Result<ProviderTurnResult, SdkError> {
+            Ok(ProviderTurnResult {
+                response_id: Some("resp-1".to_owned()),
+                assistant_content: Vec::new(),
+                tool_calls: Vec::new(),
+                finish_reason: ProviderFinishReason::Stop,
+                usage: TokenUsage::default(),
+                replay_attachments: Vec::new(),
+                continuation: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_host_cap_proxy_methods_fail_closed() {
+        let root = ResourceHandleId::new("workspace").unwrap();
+        let path = RelativeResourcePath::parse("src/lib.rs").unwrap();
+        let proxy = MinimalReadOnlyProxy;
+        let deny_all = DenyAllHostCapProxy::new("confined");
+
+        let stat_req = HostFsStatRequest {
+            root_handle: root.clone(),
+            relative_path: path.clone(),
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+        let glob_req = HostFsGlobRequest {
+            root_handle: root.clone(),
+            relative_path: RelativeResourcePath::root(),
+            pattern: "**/*.rs".to_owned(),
+            max_results: 32,
+            include_hidden: false,
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+        let grep_req = HostFsGrepRequest {
+            root_handle: root,
+            relative_path: path,
+            pattern: "HostCapProxy".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: Some("*.rs".to_owned()),
+            max_matches: 16,
+            max_file_bytes: Some(1024 * 1024),
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+
+        assert!(matches!(
+            proxy.fs_stat(stat_req.clone()).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            proxy.fs_glob(glob_req.clone()).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            proxy.fs_grep(grep_req.clone()).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+
+        assert_eq!(
+            deny_all.fs_stat(stat_req).await,
+            Err(SdkError::CapabilityDenied("confined".to_owned()))
+        );
+        assert_eq!(
+            deny_all.fs_glob(glob_req).await,
+            Err(SdkError::CapabilityDenied("confined".to_owned()))
+        );
+        assert_eq!(
+            deny_all.fs_grep(grep_req).await,
+            Err(SdkError::CapabilityDenied("confined".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_stream_turn_with_options_delegates_to_stream_turn() {
+        let provider = StubProvider;
+        let plan = ProviderRequestPlan {
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            run_id: RunId::initial(),
+            turn_id: TurnId::initial(),
+            attempt_id: AttemptId::initial(),
+            model: "test-model".to_owned(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            rendered_contributions: Vec::new(),
+            replay_attachments: Vec::new(),
+            continuation: None,
+            projection_constraints: None,
+            cache_routing_key: None,
+            prefix_fingerprint: None,
+            authorization_domain: AuthorizationDomain::new("domain").unwrap(),
+            plan_digest: ContentDigest::sha256_of(b"plan"),
+        };
+        let options = ModelRequestOptions::new()
+            .with_service_tier(ServiceTier::Fast)
+            .with_cache_retention(CacheRetention::Ephemeral)
+            .with_sampling(SamplingParams::new().with_temperature(0.5).unwrap())
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let result = provider
+            .stream_turn_with_options(plan, options, tx)
+            .await
+            .unwrap();
+        assert_eq!(result.response_id.as_deref(), Some("resp-1"));
+    }
 }
