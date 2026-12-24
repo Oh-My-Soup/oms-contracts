@@ -32,6 +32,7 @@ pub enum ToolStreamEvent {
 /// Host-side streaming handle for an in-flight RPC tool invocation.
 pub struct ToolInvocationStream {
     handle: InvocationHandle,
+    logical_call_id: LogicalCallId,
     auth_guard: ActiveInvocationGuard,
 }
 
@@ -63,9 +64,10 @@ impl ToolInvocationStream {
             match ev {
                 InvocationEvent::Data(data) => {
                     if let Some(data::Payload::ToolProgress(tp)) = data.payload {
+                        // The call identity comes from the host's stream, never from the plugin.
                         return Some(ToolStreamEvent::Progress {
                             update: ToolProgressUpdate {
-                                logical_call_id: LogicalCallId::new(tp.logical_call_id),
+                                logical_call_id: self.logical_call_id,
                                 message: tp.message,
                                 bytes_processed: (tp.bytes_processed > 0)
                                     .then_some(tp.bytes_processed),
@@ -296,6 +298,7 @@ impl RpcToolClient {
         &self,
         invocation: ToolInvocation,
     ) -> Result<ToolInvocationStream, SdkError> {
+        let logical_call_id = invocation.logical_call_id;
         let auth = ActiveInvocationAuth {
             binding: invocation.binding.clone(),
             granted_capabilities: invocation.granted_capabilities.clone(),
@@ -318,7 +321,11 @@ impl RpcToolClient {
             active_invocations: self.active_invocations.clone(),
             request_id: handle.request_id(),
         };
-        Ok(ToolInvocationStream { handle, auth_guard })
+        Ok(ToolInvocationStream {
+            handle,
+            logical_call_id,
+            auth_guard,
+        })
     }
 
     /// Cleanly shut down the RPC client connection.

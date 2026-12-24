@@ -23,7 +23,7 @@ use oms_contracts::{
 use oms_sdk::{
     DenyAllHostCapProxy, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
     HostFsReadResponse, RpcToolClient, RpcToolServer, SdkError, Tool, ToolExecutionContext,
-    default_handshake_info,
+    ToolStreamEvent, default_handshake_info,
 };
 use oms_wire::{
     InboundInvocation, InvocationEvent, RpcEndpoint, WireDeadlines, WireError, WireLimits,
@@ -32,7 +32,7 @@ use oms_wire::{
         self, Envelope, HandshakeInfo, WireFaultCode, WireHostOpKind, WireNonExecutionProof, data,
         envelope::Body, finish, host_call, host_reply, open,
     },
-    read_frame, write_frame,
+    read_frame, tool_output_to_wire, write_frame,
 };
 use tokio::{
     io::{DuplexStream, ReadHalf, WriteHalf},
@@ -1190,4 +1190,153 @@ async fn a_lost_connection_is_not_reported_as_a_failed_call() {
         }
         peer.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn progress_updates_always_keep_the_host_logical_call_id() {
+    let (host_stream, plugin_stream) = tokio::io::duplex(64 * 1024);
+    let (host_r, host_w) = tokio::io::split(host_stream);
+    let (mut peer_r, mut peer_w) = tokio::io::split(plugin_stream);
+    let limits = WireLimits::default();
+
+    let peer = tokio::spawn(async move {
+        let info = handshake(&WireLimits::default());
+        let hello = envelope(0, 0, Body::Hello(proto::Hello { info: Some(info) }));
+        write_frame(&mut peer_w, &hello, u32::MAX).await.unwrap();
+        read_frame(&mut peer_r, u32::MAX).await.unwrap().unwrap();
+
+        let (open_a, _) = read_frame(&mut peer_r, u32::MAX).await.unwrap().unwrap();
+        let (open_b, _) = read_frame(&mut peer_r, u32::MAX).await.unwrap().unwrap();
+
+        // Untrusted plugin tries to spoof sibling call 11, an unseen synthetic call 9999,
+        // and an unset zero ID on stream A (host-assigned LogicalCallId(10)).
+        let forged_frames = [
+            (0, 11, "forged sibling progress"),
+            (1, 9999, "forged synthetic progress"),
+            (2, 0, "unset call id progress"),
+        ];
+        for (sequence, spoofed_id, message) in forged_frames {
+            let progress = Body::Data(proto::Data {
+                payload: Some(data::Payload::ToolProgress(proto::ToolProgress {
+                    logical_call_id: spoofed_id,
+                    message: message.into(),
+                    bytes_processed: 4,
+                    total_bytes: 8,
+                    chunk: b"ab".to_vec(),
+                })),
+            });
+            write_frame(
+                &mut peer_w,
+                &envelope(open_a.request_id, sequence, progress),
+                u32::MAX,
+            )
+            .await
+            .unwrap();
+        }
+        let finish_a = Body::Finish(proto::Finish {
+            payload: Some(finish::Payload::ToolResult(
+                tool_output_to_wire(LogicalCallId::new(11), &ToolOutput::text("a")).unwrap(),
+            )),
+        });
+        write_frame(
+            &mut peer_w,
+            &envelope(open_a.request_id, 3, finish_a),
+            u32::MAX,
+        )
+        .await
+        .unwrap();
+
+        let progress_b = Body::Data(proto::Data {
+            payload: Some(data::Payload::ToolProgress(proto::ToolProgress {
+                logical_call_id: 11,
+                message: "real sibling progress".into(),
+                bytes_processed: 1,
+                total_bytes: 1,
+                chunk: Vec::new(),
+            })),
+        });
+        write_frame(
+            &mut peer_w,
+            &envelope(open_b.request_id, 0, progress_b),
+            u32::MAX,
+        )
+        .await
+        .unwrap();
+        let finish_b = Body::Finish(proto::Finish {
+            payload: Some(finish::Payload::ToolResult(
+                tool_output_to_wire(LogicalCallId::new(11), &ToolOutput::text("b")).unwrap(),
+            )),
+        });
+        write_frame(
+            &mut peer_w,
+            &envelope(open_b.request_id, 1, finish_b),
+            u32::MAX,
+        )
+        .await
+        .unwrap();
+        (peer_r, peer_w)
+    });
+
+    let client = RpcToolClient::connect(
+        host_r,
+        host_w,
+        EPOCH,
+        handshake(&limits),
+        Arc::new(DenyAllHostCapProxy::new("no host access")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+
+    let call_a = ToolInvocation {
+        logical_call_id: LogicalCallId::new(10),
+        ..mode_call("ok")
+    };
+    let call_b = ToolInvocation {
+        logical_call_id: LogicalCallId::new(11),
+        ..mode_call("ok")
+    };
+
+    let mut stream_a = client.invoke_tool_streaming(call_a).await.unwrap();
+    let mut stream_b = client.invoke_tool_streaming(call_b).await.unwrap();
+
+    let mut observed_a = Vec::new();
+    while let Some(event) = stream_a.next_event().await {
+        match event {
+            ToolStreamEvent::Progress { update, chunk } => {
+                assert_eq!(update.logical_call_id, LogicalCallId::new(10));
+                assert_eq!(chunk, b"ab");
+                observed_a.push(update.message);
+            }
+            ToolStreamEvent::Terminal(result) => {
+                assert_eq!(result, Ok(ToolOutput::text("a")));
+            }
+        }
+    }
+    assert_eq!(
+        observed_a,
+        vec![
+            "forged sibling progress",
+            "forged synthetic progress",
+            "unset call id progress",
+        ]
+    );
+
+    let mut observed_b = Vec::new();
+    while let Some(event) = stream_b.next_event().await {
+        match event {
+            ToolStreamEvent::Progress { update, .. } => {
+                assert_eq!(update.logical_call_id, LogicalCallId::new(11));
+                observed_b.push(update.message);
+            }
+            ToolStreamEvent::Terminal(result) => {
+                assert_eq!(result, Ok(ToolOutput::text("b")));
+            }
+        }
+    }
+    assert_eq!(observed_b, vec!["real sibling progress"]);
+    assert_eq!(client.endpoint().close_reason(), None);
+
+    drop(peer.await.unwrap());
 }
