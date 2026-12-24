@@ -818,6 +818,153 @@ async fn ending_an_invocation_wakes_blocked_helpers_without_closing_the_connecti
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn host_call_queued_before_stream_ends_is_not_sent_to_the_host() {
+    let limits = WireLimits::default();
+    let plugin_deadlines = WireDeadlines {
+        callback_deadline: Duration::from_millis(150),
+        ..WireDeadlines::default()
+    };
+    let (host_stream, plugin_stream) = tokio::io::duplex(64);
+    let (mut host_r, mut host_w) = tokio::io::split(host_stream);
+    let (plugin_r, plugin_w) = tokio::io::split(plugin_stream);
+    let info = handshake(&limits);
+    let hello = envelope(
+        0,
+        0,
+        Body::Hello(proto::Hello {
+            info: Some(info.clone()),
+        }),
+    );
+    let (plugin, sent, received) = tokio::join!(
+        RpcEndpoint::accept_plugin(plugin_r, plugin_w, EPOCH, info, limits, plugin_deadlines),
+        write_frame(&mut host_w, &hello, u32::MAX),
+        read_frame(&mut host_r, u32::MAX),
+    );
+    let plugin = plugin.unwrap();
+    sent.unwrap();
+    received.unwrap().unwrap();
+    let mut invocations = plugin.take_incoming_invocations().unwrap();
+
+    for request_id in [1, 3] {
+        write_frame(
+            &mut host_w,
+            &envelope(request_id, 0, Body::Open(open_tool_list(8192))),
+            u32::MAX,
+        )
+        .await
+        .unwrap();
+    }
+    let inv1 = invocations.recv().await.unwrap();
+    let inv3 = invocations.recv().await.unwrap();
+    let ctx1 = inv1.context_handle();
+
+    // Fill the tiny 64-byte duplex pipe on sibling stream 3 so the plugin writer pauses inside
+    // `write_frame` while `host_call` and `fail()` both enqueue onto `control_tx`.
+    inv3.send_data(chunk(128)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let pending_host_call = tokio::spawn(async move {
+        ctx1.host_call(WireHostOpKind::FsRead, 1, fs_read_call())
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    inv1.fail(WireFaultCode::InternalError, "ended locally")
+        .unwrap();
+
+    // Drain frames on the host until stream 1's Fault arrives; no orphan HostCall may leave.
+    let mut saw_fault = false;
+    while !saw_fault {
+        let (frame, _) = read_frame(&mut host_r, u32::MAX).await.unwrap().unwrap();
+        match frame.body {
+            Some(Body::HostCall(_)) => {
+                panic!("terminated parent stream must not transmit a queued HostCall: {frame:?}");
+            }
+            Some(Body::Fault(fault)) if frame.request_id == 1 && !fault.fatal => {
+                saw_fault = true;
+            }
+            _ => {}
+        }
+    }
+
+    let cb_result = tokio::time::timeout(Duration::from_millis(50), pending_host_call)
+        .await
+        .expect("dropped orphan HostCall must fail locally without waiting for callback_deadline")
+        .unwrap();
+    assert!(
+        matches!(cb_result, Err(WireError::ConnectionClosed(_))),
+        "{cb_result:?}"
+    );
+
+    // Advance well past `callback_deadline` to prove the connection stays open for sibling stream 3.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(plugin.close_reason(), None);
+
+    let (finish_res, ()) = tokio::join!(inv3.finish(raw_finish(b"sibling ok")), async {
+        loop {
+            let (frame, _) = read_frame(&mut host_r, u32::MAX).await.unwrap().unwrap();
+            if matches!(frame.body, Some(Body::Finish(_))) && frame.request_id == 3 {
+                break;
+            }
+        }
+    });
+    finish_res.unwrap();
+    assert_eq!(plugin.close_reason(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_host_call_and_stream_termination_keeps_sibling_calls_open() {
+    let mut pair = Pair::with_limits(WireLimits::default()).await;
+    let mut callbacks = pair.host.take_incoming_callbacks().unwrap();
+    let callback_handler = tokio::spawn(async move {
+        while let Some(callback) = callbacks.recv().await {
+            let _ = callback.reply_error(WireFaultCode::CapabilityDenied, "denied");
+        }
+    });
+
+    let sibling = pair.host.open_invocation(open_tool_list(0)).unwrap();
+    let sibling_inv = pair.invocations.recv().await.unwrap();
+
+    for round in 0..80_u32 {
+        let call = pair.host.open_invocation(open_tool_list(0)).unwrap();
+        let inv = pair.invocations.recv().await.unwrap();
+        let ctx = inv.context_handle();
+
+        let caller = tokio::spawn(async move {
+            ctx.host_call(WireHostOpKind::FsRead, 1, fs_read_call())
+                .await
+        });
+        let ender = tokio::spawn(async move {
+            match round % 3 {
+                0 => {
+                    let _ = inv.fail(WireFaultCode::InternalError, "race fail");
+                }
+                1 => {
+                    let _ = inv.finish(raw_finish(b"race finish")).await;
+                }
+                _ => drop(inv),
+            }
+        });
+
+        let (cb_res, end_res) = tokio::join!(caller, ender);
+        end_res.unwrap();
+        let cb_res = cb_res.unwrap();
+        assert!(
+            !matches!(cb_res, Err(WireError::CallbackDeadlineExceeded { .. })),
+            "round {round}: {cb_res:?}"
+        );
+        let _ = call.wait_finish().await;
+        pair.assert_open();
+    }
+
+    sibling_inv.finish(raw_finish(b"sibling ok")).await.unwrap();
+    assert_eq!(sibling.wait_finish().await, Ok(raw_finish(b"sibling ok")));
+    pair.assert_serves_calls().await;
+    drop(pair);
+    callback_handler.await.unwrap();
+}
+
 // ============================================================================
 // The same rules seen through the tool client and server
 // ============================================================================
