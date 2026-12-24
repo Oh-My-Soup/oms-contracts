@@ -253,6 +253,7 @@ pub struct ModelPreset {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawModelPreset {
     name: ModelPresetName,
     model: String,
@@ -476,5 +477,30 @@ mod tests {
             ModelPreset::new(valid_name, "m".repeat(MAX_MODEL_ID_LEN + 1)),
             Err(ContractError::SchemaLimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn model_preset_deserialization_rejects_unknown_fields() {
+        let json_with_unknown = r#"{
+            "name": "fast",
+            "model": "gpt-5.4",
+            "unexpected_option": true
+        }"#;
+        let json_err = serde_json::from_str::<ModelPreset>(json_with_unknown).unwrap_err();
+        assert!(
+            json_err.to_string().contains("unknown field"),
+            "expected unknown-field JSON error, got: {json_err}"
+        );
+
+        let toml_with_unknown = concat!(
+            "name = \"fast\"\n",
+            "model = \"gpt-5.4\"\n",
+            "unexpected_option = true\n",
+        );
+        let toml_err = toml::from_str::<ModelPreset>(toml_with_unknown).unwrap_err();
+        assert!(
+            toml_err.to_string().contains("unknown field"),
+            "expected unknown-field TOML error, got: {toml_err}"
+        );
     }
 }
