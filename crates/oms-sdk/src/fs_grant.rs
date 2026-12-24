@@ -172,6 +172,9 @@ pub fn authorize_fs_list(
 }
 
 /// Whether one of `granted_capabilities` allows inspecting metadata (`fs_stat`) for `req_path`.
+///
+/// Enforces root handle, `subpath` prefix, `allow_subdirectories`, and `allowed_extensions` so
+/// disallowed files cannot be probed for existence, size, or modification time (`CS-34`).
 pub fn authorize_fs_stat(
     granted_capabilities: &[CapabilitySpec],
     req_root: &ResourceHandleId,
@@ -196,6 +199,10 @@ pub fn authorize_fs_stat(
         };
 
         if !constraints.allow_subdirectories && rel_below.contains('/') {
+            continue;
+        }
+
+        if !matches_allowed_extension(req_path, &constraints.allowed_extensions) {
             continue;
         }
 
@@ -242,15 +249,24 @@ pub fn authorize_fs_glob(
     false
 }
 
-/// Whether one of `granted_capabilities` allows content search (`fs_grep`) anchored at `req_path`.
+/// Whether one of `granted_capabilities` allows content search (`fs_grep`) anchored at `req_path`
+/// with per-file byte limit `req_max_file_bytes`.
 ///
-/// Recursive searches require both `allow_list_dir` and `allow_subdirectories`; non-recursive
-/// searches require `req_path` within `subpath` (respecting `allow_subdirectories`).
+/// Because [`HostFsGrepRequest`](crate::HostFsGrepRequest) carries no non-recursive flag and
+/// recursively walks directory targets without per-file extension filtering, authorization fails
+/// closed (`CS-34`) unless a matching [`CapabilitySpec::FsRead`] grant:
+/// - matches `req_root` and contains `req_path` within `subpath`;
+/// - permits both `allow_list_dir` and `allow_subdirectories` (lexical pre-I/O checks cannot
+///   distinguish a regular file from a directory on disk);
+/// - has an empty `allowed_extensions` allow-list (directory grep walks all regular files without
+///   enforcing extension restrictions); and
+/// - satisfies `max_read_bytes` when set (`req_max_file_bytes` must be `Some(bytes)` with
+///   `1 <= bytes <= limit`).
 pub fn authorize_fs_grep(
     granted_capabilities: &[CapabilitySpec],
     req_root: &ResourceHandleId,
     req_path: &RelativeResourcePath,
-    recursive: bool,
+    req_max_file_bytes: Option<u64>,
 ) -> bool {
     for cap in granted_capabilities {
         let CapabilitySpec::FsRead {
@@ -266,16 +282,27 @@ pub fn authorize_fs_grep(
             continue;
         }
 
-        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
-            continue;
-        };
-
-        if recursive && (!constraints.allow_list_dir || !constraints.allow_subdirectories) {
+        if relative_path_within_prefix(subpath.as_ref(), req_path).is_none() {
             continue;
         }
 
-        if !constraints.allow_subdirectories && rel_below.contains('/') {
+        if !constraints.allow_list_dir || !constraints.allow_subdirectories {
             continue;
+        }
+
+        if !constraints.allowed_extensions.is_empty() {
+            continue;
+        }
+
+        if let Some(limit) = constraints.max_read_bytes {
+            // Reject omitted (`None`, which brokers default to a larger cap), zero, or
+            // over-budget per-file limits before ever touching `HostCapProxy`.
+            let Some(requested) = req_max_file_bytes else {
+                continue;
+            };
+            if requested == 0 || requested > limit {
+                continue;
+            }
         }
 
         return true;
@@ -353,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn stat_glob_and_grep_grants_enforce_prefix_list_and_depth_bounds() {
+    fn stat_glob_and_grep_grants_enforce_prefix_list_depth_extension_and_size_bounds() {
         let root = ResourceHandleId::new("workspace").unwrap();
         let shallow_no_list = grant(
             "src",
@@ -363,7 +390,11 @@ mod tests {
                 ..FsConstraints::default()
             },
         );
+        let root_path = RelativeResourcePath::root();
         let src_file = RelativeResourcePath::parse("src/lib.rs").unwrap();
+        let src_env = RelativeResourcePath::parse("src/.env").unwrap();
+        let src_key = RelativeResourcePath::parse("src/secret.key").unwrap();
+        let src_sub = RelativeResourcePath::parse("src/sub").unwrap();
         let nested_file = RelativeResourcePath::parse("src/sub/mod.rs").unwrap();
         let src_dir = RelativeResourcePath::parse("src").unwrap();
         let outside = RelativeResourcePath::parse("other/lib.rs").unwrap();
@@ -372,9 +403,121 @@ mod tests {
         assert!(!authorize_fs_stat(&shallow_no_list, &root, &nested_file));
         assert!(!authorize_fs_stat(&shallow_no_list, &root, &outside));
 
+        // `fs_stat` enforces `allowed_extensions` so disallowed files cannot be probed.
+        let ext_restricted_stat = grant(
+            "src",
+            FsConstraints {
+                allow_subdirectories: true,
+                allowed_extensions: vec![".rs".to_owned()],
+                ..FsConstraints::default()
+            },
+        );
+        assert!(authorize_fs_stat(&ext_restricted_stat, &root, &src_file));
+        assert!(authorize_fs_stat(&ext_restricted_stat, &root, &nested_file));
+        assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_env));
+        assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_key));
+        assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_dir));
+        assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_sub));
+
         assert!(!authorize_fs_glob(&shallow_no_list, &root, &src_dir, false));
-        assert!(authorize_fs_grep(&shallow_no_list, &root, &src_file, false));
-        assert!(!authorize_fs_grep(&shallow_no_list, &root, &src_dir, true));
+
+        // `fs_grep` denies every target unless both `allow_list_dir` and `allow_subdirectories`
+        // are granted.
+        for path in [&root_path, &src_dir, &src_sub, &src_file, &nested_file] {
+            assert!(
+                !authorize_fs_grep(&shallow_no_list, &root, path, Some(512)),
+                "expected grep denial without list/subdir grants for {path}"
+            );
+        }
+
+        let list_no_subdirs = grant(
+            "src",
+            FsConstraints {
+                allow_list_dir: true,
+                allow_subdirectories: false,
+                ..FsConstraints::default()
+            },
+        );
+        assert!(!authorize_fs_grep(
+            &list_no_subdirs,
+            &root,
+            &src_dir,
+            Some(512)
+        ));
+        assert!(!authorize_fs_grep(
+            &list_no_subdirs,
+            &root,
+            &src_file,
+            Some(512)
+        ));
+
+        let subdirs_no_list = grant(
+            "src",
+            FsConstraints {
+                allow_list_dir: false,
+                allow_subdirectories: true,
+                ..FsConstraints::default()
+            },
+        );
+        assert!(!authorize_fs_grep(
+            &subdirs_no_list,
+            &root,
+            &src_dir,
+            Some(512)
+        ));
+
+        // `fs_grep` fails closed whenever `allowed_extensions` restricts readable file types.
+        let ext_restricted_grep = grant(
+            "src",
+            FsConstraints {
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: vec![".rs".to_owned()],
+                max_read_bytes: Some(1024),
+            },
+        );
+        for path in [&src_dir, &src_file, &src_env, &src_key] {
+            assert!(
+                !authorize_fs_grep(&ext_restricted_grep, &root, path, Some(512)),
+                "expected grep denial when allowed_extensions is non-empty for {path}"
+            );
+        }
+
+        // `fs_grep` enforces `max_read_bytes` (rejecting None, 0, and > limit).
+        let byte_capped_grep = grant(
+            "src",
+            FsConstraints {
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                max_read_bytes: Some(1024),
+                allowed_extensions: Vec::new(),
+            },
+        );
+        assert!(authorize_fs_grep(
+            &byte_capped_grep,
+            &root,
+            &src_dir,
+            Some(1024)
+        ));
+        assert!(authorize_fs_grep(
+            &byte_capped_grep,
+            &root,
+            &src_file,
+            Some(1)
+        ));
+        assert!(!authorize_fs_grep(&byte_capped_grep, &root, &src_dir, None));
+        assert!(!authorize_fs_grep(
+            &byte_capped_grep,
+            &root,
+            &src_dir,
+            Some(0)
+        ));
+        assert!(!authorize_fs_grep(
+            &byte_capped_grep,
+            &root,
+            &src_dir,
+            Some(1025)
+        ));
 
         let recursive_grant = grant(
             "src",
@@ -385,8 +528,14 @@ mod tests {
             },
         );
         assert!(authorize_fs_glob(&recursive_grant, &root, &src_dir, true));
-        assert!(authorize_fs_grep(&recursive_grant, &root, &src_dir, true));
+        assert!(authorize_fs_grep(&recursive_grant, &root, &src_dir, None));
+        assert!(authorize_fs_grep(
+            &recursive_grant,
+            &root,
+            &src_file,
+            Some(4096)
+        ));
         assert!(!authorize_fs_glob(&recursive_grant, &root, &outside, true));
-        assert!(!authorize_fs_grep(&recursive_grant, &root, &outside, true));
+        assert!(!authorize_fs_grep(&recursive_grant, &root, &outside, None));
     }
 }
