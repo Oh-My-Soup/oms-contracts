@@ -747,3 +747,174 @@ fn single_line_triple_backtick_inline_code_at_line_start_resumes_healing() {
     );
     assert_eq!(heal_by_raw_bytes(four_ticks, 1), whole_four);
 }
+
+#[test]
+fn dsml_stripper_preserves_multi_backtick_inline_code_spans_and_nested_backticks() {
+    for quoted in [
+        "Use ``<｜DSML｜invoke>`` in docs",
+        "Use ``a <｜DSML｜invoke> b`` in docs",
+        "Use ``a `tick` <｜DSML｜invoke> b`` in docs",
+        "Use ``a ```triple``` <｜DSML｜invoke> b`` in docs",
+        "Use `<｜DSML｜invoke\nname=\"x\">` across a soft break",
+        "Keep \\\\`<｜DSML｜invoke>` after escaped backslash",
+    ] {
+        assert_eq!(
+            strip_dsml_tool_markup(quoted),
+            None,
+            "expected quoted inline span preserved verbatim: {quoted:?}"
+        );
+    }
+
+    assert_eq!(
+        strip_dsml_tool_markup("Use ``<｜DSML｜invoke>`` in docs <｜Assistant｜>leaked").as_deref(),
+        Some("Use ``<｜DSML｜invoke>`` in docs leaked")
+    );
+    assert_eq!(
+        strip_dsml_tool_markup("```<｜DSML｜invoke>``` <｜Assistant｜>leaked").as_deref(),
+        Some("```<｜DSML｜invoke>``` leaked")
+    );
+    assert_eq!(
+        strip_dsml_tool_markup("````a `b` <｜DSML｜invoke>````\n<｜Assistant｜>leaked").as_deref(),
+        Some("````a `b` <｜DSML｜invoke>````\nleaked")
+    );
+    assert_eq!(
+        strip_dsml_tool_markup("Unclosed `tick\n\n<｜Assistant｜>leaked `tail`").as_deref(),
+        Some("Unclosed `tick\n\nleaked `tail`")
+    );
+    assert_eq!(
+        strip_dsml_tool_markup("Escaped \\`<｜Assistant｜>leaked\\`").as_deref(),
+        Some("Escaped \\`leaked\\`")
+    );
+    assert_eq!(
+        strip_dsml_tool_markup("Keep `<｜DSML｜invoke>\\` <｜Assistant｜>leaked").as_deref(),
+        Some("Keep `<｜DSML｜invoke>\\` leaked")
+    );
+}
+
+#[test]
+fn dsml_stripper_preserves_nested_and_indented_commonmark_fenced_code_blocks() {
+    let nested_backtick_fence = concat!(
+        "````markdown\n",
+        "```\n",
+        "<｜DSML｜tool_calls>example</｜DSML｜tool_calls>\n",
+        "```\n",
+        "````"
+    );
+    assert_eq!(strip_dsml_tool_markup(nested_backtick_fence), None);
+
+    let nested_tilde_fence = concat!(
+        "~~~~markdown\n",
+        "~~~\n",
+        "<｜DSML｜tool_calls>example</｜DSML｜tool_calls>\n",
+        "~~~\n",
+        "~~~~"
+    );
+    assert_eq!(strip_dsml_tool_markup(nested_tilde_fence), None);
+
+    let mixed_fence_chars = concat!(
+        "```markdown\n",
+        "~~~\n",
+        "<｜DSML｜tool_calls>example</｜DSML｜tool_calls>\n",
+        "~~~\n",
+        "```"
+    );
+    assert_eq!(strip_dsml_tool_markup(mixed_fence_chars), None);
+
+    let non_closing_info_line = concat!(
+        "```\n",
+        "```not_closing\n",
+        "<｜DSML｜tool_calls>example</｜DSML｜tool_calls>\n",
+        "```"
+    );
+    assert_eq!(strip_dsml_tool_markup(non_closing_info_line), None);
+
+    let over_indented_close_candidate = concat!(
+        "```\n",
+        "    ```\n",
+        "<｜DSML｜tool_calls>example</｜DSML｜tool_calls>\n",
+        "```"
+    );
+    assert_eq!(strip_dsml_tool_markup(over_indented_close_candidate), None);
+
+    let indented_crlf_with_trailing_leak = concat!(
+        "   ````markdown\r\n",
+        "```\r\n",
+        "````not_closing\r\n",
+        "<｜DSML｜tool_calls>example</｜DSML｜tool_calls>\r\n",
+        "  ````` \t\r\n",
+        "<｜Assistant｜>leaked"
+    );
+    assert_eq!(
+        strip_dsml_tool_markup(indented_crlf_with_trailing_leak).as_deref(),
+        Some(concat!(
+            "   ````markdown\r\n",
+            "```\r\n",
+            "````not_closing\r\n",
+            "<｜DSML｜tool_calls>example</｜DSML｜tool_calls>\r\n",
+            "  ````` \t\r\n",
+            "leaked"
+        ))
+    );
+
+    let unclosed_inline_before_fence = concat!(
+        "Unclosed `tick\n",
+        "```rust\n",
+        "let quote = \"`\";\n",
+        "```\n",
+        "<｜Assistant｜>leaked"
+    );
+    assert_eq!(
+        strip_dsml_tool_markup(unclosed_inline_before_fence).as_deref(),
+        Some(concat!(
+            "Unclosed `tick\n",
+            "```rust\n",
+            "let quote = \"`\";\n",
+            "```\n",
+            "leaked"
+        ))
+    );
+}
+
+#[test]
+fn dsml_stripper_strips_leaks_after_midline_tildes_and_unclosed_midline_backticks() {
+    for (input, expected) in [
+        (
+            "Separator ~~~ here <｜Assistant｜>leaked",
+            "Separator ~~~ here leaked",
+        ),
+        (
+            "Separator ``` here <｜Assistant｜>leaked",
+            "Separator ``` here leaked",
+        ),
+        (
+            "Separator ~~~ here\n<｜Assistant｜>leaked",
+            "Separator ~~~ here\nleaked",
+        ),
+        (
+            "Separator ``` here\n<｜Assistant｜>leaked",
+            "Separator ``` here\nleaked",
+        ),
+        (
+            "    ~~~ indented four spaces\n<｜Assistant｜>leaked",
+            "    ~~~ indented four spaces\nleaked",
+        ),
+        (
+            "    ``` indented four spaces\n<｜Assistant｜>leaked",
+            "    ``` indented four spaces\nleaked",
+        ),
+        (
+            "Prefix ``unclosed <｜Assistant｜>leaked",
+            "Prefix ``unclosed leaked",
+        ),
+        (
+            "Prefix ```<｜DSML｜invoke>``` and <｜Assistant｜>leaked",
+            "Prefix ```<｜DSML｜invoke>``` and leaked",
+        ),
+    ] {
+        assert_eq!(
+            strip_dsml_tool_markup(input).as_deref(),
+            Some(expected),
+            "input {input:?}"
+        );
+    }
+}

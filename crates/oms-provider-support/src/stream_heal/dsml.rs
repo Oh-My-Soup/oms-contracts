@@ -1,6 +1,10 @@
 //! Streaming `DeepSeek` `DSML` (`<｜DSML｜...>`, `<|DSML|...>`) and `DeepSeek` chat-template token
 //! classifier plus standalone leak-stripping helpers (pure Rust, zero regex, `CS-35`, `CS-37`).
 
+use std::collections::BTreeMap;
+
+use super::fenced::compute_fence_ranges;
+
 /// Maximum byte length of a single `<｜DSML｜...>` / `<|DSML|...>` tag held back while streaming.
 const MAX_DSML_TAG_BYTES: usize = 192;
 
@@ -750,44 +754,144 @@ fn find_blank_line(text: &str) -> Option<usize> {
 }
 
 fn find_quoted_code_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let bytes = text.as_bytes();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let rest = text.get(pos..).unwrap_or_default();
-        if rest.starts_with("```") || rest.starts_with("~~~") {
-            let marker = if rest.starts_with("```") {
-                "```"
-            } else {
-                "~~~"
-            };
-            let after_open = pos.saturating_add(3);
-            let close = text
-                .get(after_open..)
-                .and_then(|tail| tail.find(marker))
-                .map_or(text.len(), |rel| {
-                    after_open.saturating_add(rel).saturating_add(3)
-                });
-            spans.push((pos, close));
-            pos = close;
-            continue;
+    let fence_ranges = compute_fence_ranges(text);
+    let mut spans = Vec::with_capacity(fence_ranges.len());
+    let mut cursor = 0;
+
+    for (fence_start, fence_end) in fence_ranges {
+        if let Some(region) = text.get(cursor..fence_start) {
+            collect_inline_code_spans_in_region(region, cursor, &mut spans);
         }
-        if bytes.get(pos) == Some(&b'`') {
-            let after_tick = pos.saturating_add(1);
-            if let Some(tail) = text.get(after_tick..) {
-                if let Some(rel) = tail.find(['`', '\n']) {
-                    if tail.as_bytes().get(rel) == Some(&b'`') {
-                        let end = after_tick.saturating_add(rel).saturating_add(1);
-                        spans.push((pos, end));
-                        pos = end;
-                        continue;
+        spans.push((fence_start, fence_end));
+        cursor = fence_end;
+    }
+
+    if let Some(tail) = text.get(cursor..) {
+        collect_inline_code_spans_in_region(tail, cursor, &mut spans);
+    }
+
+    spans
+}
+
+fn collect_inline_code_spans_in_region(
+    region: &str,
+    base_offset: usize,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    if !region.contains('`') {
+        return;
+    }
+
+    let mut paragraph_bounds: Option<(usize, usize)> = None;
+    let mut line_start = 0;
+    while line_start <= region.len() {
+        let rest = region.get(line_start..).unwrap_or_default();
+        let newline = rest.find('\n');
+        let line_end = match newline {
+            Some(rel) => line_start.saturating_add(rel),
+            None => region.len(),
+        };
+        let line = region.get(line_start..line_end).unwrap_or_default();
+        let is_blank = line
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'));
+
+        if is_blank {
+            if let Some((para_start, para_end)) = paragraph_bounds.take() {
+                if let Some(paragraph) = region.get(para_start..para_end) {
+                    collect_inline_code_spans_in_paragraph(
+                        paragraph,
+                        base_offset.saturating_add(para_start),
+                        spans,
+                    );
+                }
+            }
+        } else {
+            paragraph_bounds = Some(match paragraph_bounds {
+                Some((para_start, _)) => (para_start, line_end),
+                None => (line_start, line_end),
+            });
+        }
+
+        let Some(rel) = newline else {
+            break;
+        };
+        line_start = line_start.saturating_add(rel).saturating_add(1);
+    }
+
+    if let Some((para_start, para_end)) = paragraph_bounds {
+        if let Some(paragraph) = region.get(para_start..para_end) {
+            collect_inline_code_spans_in_paragraph(
+                paragraph,
+                base_offset.saturating_add(para_start),
+                spans,
+            );
+        }
+    }
+}
+
+fn collect_inline_code_spans_in_paragraph(
+    paragraph: &str,
+    base_offset: usize,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    if !paragraph.contains('`') {
+        return;
+    }
+
+    let bytes = paragraph.as_bytes();
+    let mut runs_by_len: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut scan = 0;
+    while scan < bytes.len() {
+        if bytes.get(scan) == Some(&b'`') {
+            let run_start = scan;
+            while bytes.get(scan) == Some(&b'`') {
+                scan = scan.saturating_add(1);
+            }
+            let run_len = scan.saturating_sub(run_start);
+            runs_by_len.entry(run_len).or_default().push(run_start);
+        } else {
+            scan = scan.saturating_add(1);
+        }
+    }
+
+    let mut pos = 0;
+    let mut escaped = false;
+    while pos < bytes.len() {
+        match bytes.get(pos) {
+            Some(b'\\') => {
+                escaped = !escaped;
+                pos = pos.saturating_add(1);
+            }
+            Some(b'`') if escaped => {
+                escaped = false;
+                pos = pos.saturating_add(1);
+            }
+            Some(b'`') => {
+                let open_start = pos;
+                while bytes.get(pos) == Some(&b'`') {
+                    pos = pos.saturating_add(1);
+                }
+                let open_len = pos.saturating_sub(open_start);
+                if let Some(positions) = runs_by_len.get(&open_len) {
+                    let next_idx = positions.partition_point(|&start| start < pos);
+                    if let Some(&close_start) = positions.get(next_idx) {
+                        let close_end = close_start.saturating_add(open_len);
+                        spans.push((
+                            base_offset.saturating_add(open_start),
+                            base_offset.saturating_add(close_end),
+                        ));
+                        pos = close_end;
                     }
                 }
             }
+            Some(_) => {
+                escaped = false;
+                pos = pos.saturating_add(1);
+            }
+            None => break,
         }
-        pos = pos.saturating_add(1);
     }
-    spans
 }
 
 fn skip_bounded_spaces(buf: &str, start: usize) -> usize {

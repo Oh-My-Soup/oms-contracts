@@ -358,6 +358,80 @@ impl FencedThinkingState {
     }
 }
 
+/// Parse a `CommonMark` line-start code fence run (`0..=3` ASCII spaces followed by at least three
+/// backticks or tildes), returning `(fence_char, run_len, trailing_slice_without_cr)`.
+fn parse_fence_run(line: &str) -> Option<(u8, usize, &str)> {
+    let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+    let bytes = trimmed_cr.as_bytes();
+    let spaces = bytes
+        .iter()
+        .take(4)
+        .take_while(|byte| **byte == b' ')
+        .count();
+    if spaces > 3 {
+        return None;
+    }
+    let &fence_char = bytes.get(spaces)?;
+    if fence_char != b'`' && fence_char != b'~' {
+        return None;
+    }
+    let run = bytes
+        .get(spaces..)?
+        .iter()
+        .take_while(|byte| **byte == fence_char)
+        .count();
+    if run < 3 {
+        return None;
+    }
+    let rest = trimmed_cr
+        .get(spaces.saturating_add(run)..)
+        .unwrap_or_default();
+    Some((fence_char, run, rest))
+}
+
+/// Compute sorted, non-overlapping byte ranges of `CommonMark` fenced code blocks in `text`.
+///
+/// Each closed range spans from the start of the opening fence line through the end of the closing
+/// fence line (excluding any trailing `\r\n` or `\n` line terminator). An unclosed line-start
+/// fenced code block extends to `text.len()`.
+pub(super) fn compute_fence_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut open_fence: Option<(u8, usize, usize)> = None;
+    let mut line_start = 0;
+    while line_start <= text.len() {
+        let rest = text.get(line_start..).unwrap_or_default();
+        let newline = rest.find('\n');
+        let line_end = match newline {
+            Some(rel) => line_start.saturating_add(rel),
+            None => text.len(),
+        };
+        let line = text.get(line_start..line_end).unwrap_or_default();
+        if let Some((fence_char, run, after_fence)) = parse_fence_run(line) {
+            if let Some((open_char, open_len, fence_start)) = open_fence {
+                if fence_char == open_char && run >= open_len && is_horizontal_ws(after_fence) {
+                    let fence_end = if newline.is_some() && line.ends_with('\r') {
+                        line_end.saturating_sub(1)
+                    } else {
+                        line_end
+                    };
+                    ranges.push((fence_start, fence_end));
+                    open_fence = None;
+                }
+            } else if fence_char == b'~' || !after_fence.contains('`') {
+                open_fence = Some((fence_char, run, line_start));
+            }
+        }
+        let Some(rel) = newline else {
+            break;
+        };
+        line_start = line_start.saturating_add(rel).saturating_add(1);
+    }
+    if let Some((_, _, fence_start)) = open_fence {
+        ranges.push((fence_start, text.len()));
+    }
+    ranges
+}
+
 /// True when `info` contains only ASCII horizontal spaces/tabs (including empty string).
 fn is_horizontal_ws(info: &str) -> bool {
     info.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
