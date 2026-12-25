@@ -104,7 +104,8 @@ pub const fn is_observable_delta(event: &ProviderEvent) -> bool {
 ///   `ConnectionLost` still carries duplicate-billing risk if the upstream server received the
 ///   request before the socket dropped; we accept that risk here because transient pre-response
 ///   resets are short-lived and the runtime has not yet observed any output delta.
-/// - [`SdkError::ProviderRejected`] defers to its structured `retryable` flag.
+/// - [`SdkError::ProviderRejected`] defers to its structured `retryable` flag, except that a
+///   context overflow is never retried: the same request would overflow again.
 /// - [`SdkError::TimedOut`] is **never** retried here because broker timeouts typically span
 ///   minutes after the request has already reached the upstream provider, where automatic retries
 ///   risk multi-minute stalls in addition to duplicate billing.
@@ -113,7 +114,11 @@ pub const fn is_observable_delta(event: &ProviderEvent) -> bool {
 pub const fn is_retryable_sdk_error(error: &SdkError) -> bool {
     match error {
         SdkError::ConnectionLost(_) => true,
-        SdkError::ProviderRejected { retryable, .. } => *retryable,
+        SdkError::ProviderRejected {
+            retryable,
+            context_overflow,
+            ..
+        } => *retryable && !*context_overflow,
         SdkError::TimedOut(_)
         | SdkError::Cancelled(_)
         | SdkError::CapabilityDenied(_)
@@ -381,7 +386,14 @@ where
             policy,
             cancel,
             clock,
-            |delay| sleep_with_sleeper_or_closed(sleeper, delay, event_tx),
+            |delay| async move {
+                sleep_with_sleeper_or_closed(sleeper, delay, event_tx).await;
+                if event_tx.is_closed() {
+                    // The receiver can close after the race below polled `closed_fut`. Returning
+                    // would start another attempt, so wait for the race to end the turn.
+                    std::future::pending::<()>().await;
+                }
+            },
             |attempt_number| attempt(attempt_number, ack_tracker.clone()),
         ));
         let mut closed_fut = pin!(event_tx.closed());
@@ -623,6 +635,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn run_pre_delta_turn_starts_no_attempt_after_the_receiver_drops_during_one() {
+        let clock = FixedClock::new(10_000);
+        let cancel = CancelSignal::never();
+        let sleeper = RecordingSleeper::new();
+        let (tx, rx) = mpsc::channel(16);
+        let mut receiver = Some(rx);
+        let mut attempts = 0u32;
+
+        let result: Result<ProviderTurnResult, &'static str> = run_pre_delta_turn(
+            &RetryPolicy::default(),
+            &cancel,
+            &clock,
+            &sleeper,
+            &tx,
+            |err| err.into_attempt_error().unwrap_or("cancelled"),
+            |_| "closed",
+            |_attempt_num, _ack_tracker| {
+                attempts += 1;
+                // The drop and the failure happen in the same poll of the turn.
+                drop(receiver.take());
+                async {
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error: "unavailable",
+                        retry_after: None,
+                        emitted_any_delta: false,
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err("closed"));
+        assert_eq!(attempts, 1);
+    }
+
     #[test]
     fn retryable_sdk_error_allows_connection_lost_and_rejects_timed_out() {
         assert!(is_retryable_sdk_error(&SdkError::connection_lost(
@@ -650,6 +698,14 @@ mod tests {
             retry_after: None,
             context_overflow: false,
             message: "unauthorized".to_owned(),
+        }));
+        // Sending the same oversized request again cannot succeed.
+        assert!(!is_retryable_sdk_error(&SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: None,
+            context_overflow: true,
+            message: "prompt is too long".to_owned(),
         }));
     }
 

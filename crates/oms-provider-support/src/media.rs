@@ -503,8 +503,8 @@ impl ImagePayloadResolver for InMemoryImagePayloadResolver {
 }
 
 /// Resolve an [`oms_contracts::ContentBlock::ImageRef`] via `resolver`, verify MIME allowlist,
-/// optional `blob:sha256:` content digest, and [`MAX_INLINE_IMAGE_BYTES`], and produce an
-/// [`EncodedImageBlock`].
+/// `blob:sha256:` content digest, and [`MAX_INLINE_IMAGE_BYTES`], and produce an
+/// [`EncodedImageBlock`]. A payload whose reference has no such digest is refused.
 pub fn resolve_and_encode_image_ref(
     blob_ref: &BlobRef,
     media_type: &str,

@@ -214,13 +214,15 @@ pub fn authorize_fs_stat(
 /// Whether one of `granted_capabilities` allows running a glob search (`fs_glob`) anchored at
 /// `req_path`.
 ///
-/// Requires `allow_list_dir`, and requires `allow_subdirectories` whenever `recursive` is `true`
-/// or `req_path` descends below the granted `subpath`.
+/// [`HostFsGlobRequest`](crate::HostFsGlobRequest) cannot ask for a shallow search or filter by
+/// extension, and its response has the name, kind and size of every match in the tree. So
+/// authorization fails closed (`CS-34`) unless a matching [`CapabilitySpec::FsRead`] grant permits
+/// both `allow_list_dir` and `allow_subdirectories` and has an empty `allowed_extensions`
+/// allow-list.
 pub fn authorize_fs_glob(
     granted_capabilities: &[CapabilitySpec],
     req_root: &ResourceHandleId,
     req_path: &RelativeResourcePath,
-    recursive: bool,
 ) -> bool {
     for cap in granted_capabilities {
         let CapabilitySpec::FsRead {
@@ -232,15 +234,19 @@ pub fn authorize_fs_glob(
             continue;
         };
 
-        if root_handle != req_root || !constraints.allow_list_dir {
+        if root_handle != req_root {
             continue;
         }
 
-        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
+        if relative_path_within_prefix(subpath.as_ref(), req_path).is_none() {
             continue;
-        };
+        }
 
-        if !constraints.allow_subdirectories && (recursive || !rel_below.is_empty()) {
+        if !constraints.allow_list_dir || !constraints.allow_subdirectories {
+            continue;
+        }
+
+        if !constraints.allowed_extensions.is_empty() {
             continue;
         }
 
@@ -380,6 +386,40 @@ mod tests {
     }
 
     #[test]
+    fn a_glob_needs_a_grant_for_every_file_below_its_anchor() {
+        let root = ResourceHandleId::new("workspace").unwrap();
+        let anchor = RelativeResourcePath::parse("src").unwrap();
+        let whole_tree = FsConstraints {
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            ..FsConstraints::default()
+        };
+        let too_narrow = [
+            FsConstraints {
+                allow_list_dir: false,
+                ..whole_tree.clone()
+            },
+            FsConstraints {
+                allow_subdirectories: false,
+                ..whole_tree.clone()
+            },
+            FsConstraints {
+                allowed_extensions: vec![".rs".to_owned()],
+                ..whole_tree.clone()
+            },
+        ];
+
+        let may_glob = |constraints: &FsConstraints| {
+            let grants = grant("src", constraints.clone());
+            authorize_fs_glob(&grants, &root, &anchor)
+        };
+        assert!(may_glob(&whole_tree));
+        for constraints in &too_narrow {
+            assert!(!may_glob(constraints), "{constraints:?}");
+        }
+    }
+
+    #[test]
     fn stat_glob_and_grep_grants_enforce_prefix_list_depth_extension_and_size_bounds() {
         let root = ResourceHandleId::new("workspace").unwrap();
         let shallow_no_list = grant(
@@ -418,8 +458,6 @@ mod tests {
         assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_key));
         assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_dir));
         assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_sub));
-
-        assert!(!authorize_fs_glob(&shallow_no_list, &root, &src_dir, false));
 
         // `fs_grep` denies every target unless both `allow_list_dir` and `allow_subdirectories`
         // are granted.
@@ -527,7 +565,7 @@ mod tests {
                 ..FsConstraints::default()
             },
         );
-        assert!(authorize_fs_glob(&recursive_grant, &root, &src_dir, true));
+        assert!(authorize_fs_glob(&recursive_grant, &root, &src_dir));
         assert!(authorize_fs_grep(&recursive_grant, &root, &src_dir, None));
         assert!(authorize_fs_grep(
             &recursive_grant,
@@ -535,7 +573,7 @@ mod tests {
             &src_file,
             Some(4096)
         ));
-        assert!(!authorize_fs_glob(&recursive_grant, &root, &outside, true));
+        assert!(!authorize_fs_glob(&recursive_grant, &root, &outside));
         assert!(!authorize_fs_grep(&recursive_grant, &root, &outside, None));
     }
 }

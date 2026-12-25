@@ -142,6 +142,9 @@ impl FromStr for CacheRetention {
 /// - `max_output_tokens`: strictly positive (`>= 1`)
 /// - `stop_sequences`: at most [`MAX_STOP_SEQUENCES`] non-empty sequences, each at most
 ///   [`MAX_STOP_SEQUENCE_BYTES`] bytes without NUL bytes
+///
+/// Unknown fields are refused on deserialization, also those of a newer version, so that a
+/// requested limit is never dropped silently.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SamplingParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +160,7 @@ pub struct SamplingParams {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawSamplingParams {
     #[serde(default)]
     temperature: Option<f64>,
@@ -680,6 +684,7 @@ mod tests {
             r#"{"top_k": 0}"#,
             r#"{"max_output_tokens": 0}"#,
             r#"{"stop_sequences": [""]}"#,
+            r#"{"max_tokens": 100}"#,
         ] {
             assert!(
                 serde_json::from_str::<SamplingParams>(invalid_json).is_err(),
