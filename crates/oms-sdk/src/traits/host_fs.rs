@@ -226,6 +226,10 @@ pub struct HostFsGrepMatch {
     pub column: Option<u32>,
     /// Matched line text (may be truncated by the broker to a safe byte bound).
     pub line_text: String,
+    /// Whether `line_text` was truncated by the broker before or after the returned slice
+    /// (including multibyte UTF-8 boundary truncation shorter than the raw byte limit).
+    #[serde(default)]
+    pub line_truncated: bool,
 }
 
 /// Brokered content search (`grep`) response.
@@ -274,12 +278,22 @@ mod tests {
         assert_eq!(glob_roundtrip, glob);
 
         let grep = HostFsGrepResponse {
-            matches: vec![HostFsGrepMatch {
-                relative_path: RelativeResourcePath::parse("src/lib.rs").unwrap(),
-                line_number: 12,
-                column: Some(4),
-                line_text: "pub trait HostCapProxy".to_owned(),
-            }],
+            matches: vec![
+                HostFsGrepMatch {
+                    relative_path: RelativeResourcePath::parse("src/lib.rs").unwrap(),
+                    line_number: 12,
+                    column: Some(4),
+                    line_text: "pub trait HostCapProxy".to_owned(),
+                    line_truncated: false,
+                },
+                HostFsGrepMatch {
+                    relative_path: RelativeResourcePath::parse("src/long.rs").unwrap(),
+                    line_number: 99,
+                    column: Some(0),
+                    line_text: "needle 한한한".to_owned(),
+                    line_truncated: true,
+                },
+            ],
             truncated: true,
             files_scanned: 3,
             skipped_entries: 2,
@@ -287,5 +301,15 @@ mod tests {
         let grep_roundtrip: HostFsGrepResponse =
             serde_json::from_str(&serde_json::to_string(&grep).unwrap()).unwrap();
         assert_eq!(grep_roundtrip, grep);
+        assert!(!grep_roundtrip.matches[0].line_truncated);
+        assert!(grep_roundtrip.matches[1].line_truncated);
+
+        // Omitted `line_truncated` in older serialized payloads defaults to `false`.
+        let legacy_match: HostFsGrepMatch = serde_json::from_str(
+            r#"{"relative_path":"src/lib.rs","line_number":12,"column":4,"line_text":"pub trait HostCapProxy"}"#,
+        )
+        .unwrap();
+        assert!(!legacy_match.line_truncated);
+        assert_eq!(legacy_match, grep.matches[0]);
     }
 }
