@@ -1,9 +1,7 @@
 //! Pure-Rust HTTP `Retry-After` (`delta-seconds` and RFC 9110 `IMF-fixdate`) and
-//! `retry-after-ms` header parsing clamped to [`crate::retry::HARD_MAX_DELAY`].
+//! `retry-after-ms` header parsing returning the exact server-requested delay.
 
 use std::{collections::BTreeMap, time::Duration};
-
-use super::{HARD_MAX_DELAY, RetryPolicy, min_duration};
 
 const IMF_FIXDATE_LEN: usize = 29;
 const MILLIS_PER_SEC: u64 = 1_000;
@@ -24,57 +22,50 @@ fn trim_http_header_value(header_value: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-/// Parse an HTTP `Retry-After` header value into a delay clamped to `max_delay` (and
-/// [`HARD_MAX_DELAY`]).
+/// Parse an HTTP `Retry-After` header value into the exact delay requested by the server.
 ///
 /// Supports both:
 /// - Non-negative delta-seconds (integer or fractional decimal seconds, e.g. `"5"`, `"0"`, `"1.5"`)
 /// - RFC 9110 §5.6.7 `IMF-fixdate` timestamps (e.g. `"Wed, 21 Oct 2015 07:28:00 GMT"`)
 ///
 /// Timestamps at or before `now_unix_ms` saturate to [`Duration::ZERO`]. Malformed values or
-/// values containing non-HTAB control characters return `None`.
-pub fn parse_retry_after(
-    header_value: &str,
-    now_unix_ms: u64,
-    max_delay: Duration,
-) -> Option<Duration> {
-    let cap = min_duration(max_delay, HARD_MAX_DELAY);
+/// values containing non-HTAB control characters return `None`. Callers compare the returned
+/// delay against their retry policy bounds instead of truncating it and retrying prematurely.
+pub fn parse_retry_after(header_value: &str, now_unix_ms: u64) -> Option<Duration> {
     let trimmed = trim_http_header_value(header_value)?;
 
     if let Some(delta) = parse_delta_seconds(trimmed) {
-        return Some(min_duration(delta, cap));
+        return Some(delta);
     }
 
     let target_unix_ms = parse_imf_fixdate_unix_ms(trimmed)?;
     let delta_ms = target_unix_ms.saturating_sub(now_unix_ms);
-    Some(min_duration(Duration::from_millis(delta_ms), cap))
+    Some(Duration::from_millis(delta_ms))
 }
 
-/// Parse a millisecond `retry-after-ms` header value (e.g. Anthropic) clamped to `max_delay`.
+/// Parse a millisecond `retry-after-ms` header value (e.g. Anthropic) into the exact delay
+/// requested by the server.
 ///
 /// Malformed values or values containing non-HTAB control characters return `None`.
-pub fn parse_retry_after_ms(header_value: &str, max_delay: Duration) -> Option<Duration> {
-    let cap = min_duration(max_delay, HARD_MAX_DELAY);
+pub fn parse_retry_after_ms(header_value: &str) -> Option<Duration> {
     let trimmed = trim_http_header_value(header_value)?;
     if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let millis = trimmed.parse::<u64>().unwrap_or(u64::MAX);
-    Some(min_duration(Duration::from_millis(millis), cap))
+    Some(Duration::from_millis(millis))
 }
 
-/// Extract the largest valid retry delay from `retry-after-ms` and `retry-after` headers,
-/// clamped to [`RetryPolicy::max_delay`].
+/// Extract the largest valid server-requested retry delay from `retry-after-ms` and `retry-after`
+/// headers without clamping.
 pub fn parse_retry_after_headers(
     headers: &BTreeMap<String, String>,
     now_unix_ms: u64,
-    policy: &RetryPolicy,
 ) -> Option<Duration> {
-    let max_delay = policy.max_delay();
-    let from_ms = header_value_ignore_ascii_case(headers, "retry-after-ms")
-        .and_then(|value| parse_retry_after_ms(value, max_delay));
+    let from_ms =
+        header_value_ignore_ascii_case(headers, "retry-after-ms").and_then(parse_retry_after_ms);
     let from_std = header_value_ignore_ascii_case(headers, "retry-after")
-        .and_then(|value| parse_retry_after(value, now_unix_ms, max_delay));
+        .and_then(|value| parse_retry_after(value, now_unix_ms));
     match (from_ms, from_std) {
         (Some(left), Some(right)) => Some(left.max(right)),
         (Some(delay), None) | (None, Some(delay)) => Some(delay),
@@ -254,44 +245,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_retry_after_handles_delta_seconds_imf_fixdate_and_clamping() {
-        let cap = Duration::from_secs(30);
+    fn parse_retry_after_returns_exact_server_delay_for_delta_seconds_and_imf_fixdate() {
         // 2015-10-21T07:27:50Z in Unix ms (10 seconds before 07:28:00 GMT).
         let now_ms: u64 = 1_445_412_470_000;
 
-        assert_eq!(parse_retry_after("0", now_ms, cap), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after("0", now_ms), Some(Duration::ZERO));
         assert_eq!(
-            parse_retry_after("12", now_ms, cap),
+            parse_retry_after("12", now_ms),
             Some(Duration::from_secs(12))
         );
         assert_eq!(
-            parse_retry_after(" 1.25 ", now_ms, cap),
+            parse_retry_after("120", now_ms),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_retry_after(" 1.25 ", now_ms),
             Some(Duration::from_millis(1_250))
         );
         assert_eq!(
-            parse_retry_after("1.0001", now_ms, cap),
+            parse_retry_after("1.0001", now_ms),
             Some(Duration::from_millis(1_001))
         );
         assert_eq!(
-            parse_retry_after("9999999999999999999999", now_ms, cap),
-            Some(cap)
+            parse_retry_after("9999999999999999999999", now_ms),
+            Some(Duration::from_secs(u64::MAX))
         );
         assert_eq!(
-            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now_ms, cap),
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now_ms),
             Some(Duration::from_secs(10))
         );
+        // Long IMF-fixdate delay is preserved unclamped (7 minutes 10 seconds = 430s).
         assert_eq!(
-            parse_retry_after("Wed, 21 Oct 2015 07:35:00 GMT", now_ms, cap),
-            Some(cap)
+            parse_retry_after("Wed, 21 Oct 2015 07:35:00 GMT", now_ms),
+            Some(Duration::from_secs(430))
         );
         // Past timestamp saturates to zero.
         assert_eq!(
-            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now_ms + 60_000, cap),
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now_ms + 60_000),
             Some(Duration::ZERO)
         );
         // Leap day 2024-02-29T00:00:05 GMT (5s after 00:00:00 GMT = 1_709_164_800_000 ms).
         assert_eq!(
-            parse_retry_after("Thu, 29 Feb 2024 00:00:05 GMT", 1_709_164_800_000, cap),
+            parse_retry_after("Thu, 29 Feb 2024 00:00:05 GMT", 1_709_164_800_000),
             Some(Duration::from_secs(5))
         );
 
@@ -312,7 +307,7 @@ mod tests {
             "Xxx, 21 Oct 2015 07:28:00 GMT",
         ] {
             assert_eq!(
-                parse_retry_after(malformed, now_ms, cap),
+                parse_retry_after(malformed, now_ms),
                 None,
                 "expected None for {malformed:?}"
             );
@@ -321,16 +316,19 @@ mod tests {
 
     #[test]
     fn parse_retry_after_and_ms_reject_control_characters_and_allow_http_ows() {
-        let cap = Duration::from_secs(30);
         let now_ms: u64 = 1_445_412_470_000;
 
         assert_eq!(
-            parse_retry_after("\t5\t", now_ms, cap),
+            parse_retry_after("\t5\t", now_ms),
             Some(Duration::from_secs(5))
         );
         assert_eq!(
-            parse_retry_after_ms(" \t500\t ", cap),
+            parse_retry_after_ms(" \t500\t "),
             Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            parse_retry_after_ms("120000"),
+            Some(Duration::from_secs(120))
         );
 
         for injected in [
@@ -349,12 +347,12 @@ mod tests {
             "\u{0085}500",
         ] {
             assert_eq!(
-                parse_retry_after_ms(injected, cap),
+                parse_retry_after_ms(injected),
                 None,
                 "expected parse_retry_after_ms to reject {injected:?}"
             );
             assert_eq!(
-                parse_retry_after(injected, now_ms, cap),
+                parse_retry_after(injected, now_ms),
                 None,
                 "expected parse_retry_after to reject {injected:?}"
             );

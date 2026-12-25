@@ -48,7 +48,7 @@ pub enum PreDeltaAttemptOutcome<T, E> {
         error: E,
         /// Must be `true` once any assistant output delta has been forwarded downstream (`R9`, `R13`).
         emitted_any_delta: bool,
-        /// Optional server-supplied `Retry-After` delay clamped to policy max.
+        /// Optional server-supplied `Retry-After` delay (unclamped).
         retry_after: Option<Duration>,
     },
     /// Attempt produced a benign empty completion. Retried **only** if `emitted_any_delta` is
@@ -195,6 +195,9 @@ where
                     &hooks.policy,
                     jitter,
                 );
+                if delay > hooks.policy.max_delay() {
+                    return Err(PreDeltaRetryError::Attempt(error));
+                }
                 let next_total_wait = cumulative_wait.saturating_add(delay);
                 if next_total_wait > hooks.policy.max_total_wait() {
                     return Err(PreDeltaRetryError::Attempt(error));
@@ -562,5 +565,79 @@ mod tests {
         .await;
         assert!(cancelled.unwrap_err().is_cancelled());
         assert_eq!(*pre_cancel_attempts.borrow(), 0);
+    }
+
+    #[tokio::test]
+    async fn pre_delta_executor_returns_error_immediately_when_retry_after_exceeds_max_delay() {
+        let clock = FixedClock::new(1_000);
+        let cancel = CancelSignal::never();
+        // Default policy has max_delay = 30s and max_total_wait = 60s.
+        let policy = RetryPolicy::default();
+        let attempts = RefCell::new(0u32);
+        let sleeps = RefCell::new(Vec::new());
+
+        let result: Result<&str, PreDeltaRetryError<&str>> = execute_pre_delta_with_retry(
+            &policy,
+            &cancel,
+            &clock,
+            |delay| {
+                sleeps.borrow_mut().push(delay);
+                std::future::ready(())
+            },
+            |_| {
+                *attempts.borrow_mut() += 1;
+                async {
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error: "http 429",
+                        emitted_any_delta: false,
+                        retry_after: Some(Duration::from_secs(120)),
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err(PreDeltaRetryError::Attempt("http 429")));
+        assert_eq!(*attempts.borrow(), 1);
+        assert!(sleeps.borrow().is_empty());
+
+        // Even when Retry-After <= max_delay, exceeding remaining max_total_wait returns at once.
+        let cumulative_policy = RetryPolicy::default()
+            .with_max_attempts(4)
+            .with_max_delay(Duration::from_secs(30))
+            .with_max_total_wait(Duration::from_secs(40));
+        let attempts2 = RefCell::new(0u32);
+        let sleeps2 = RefCell::new(Vec::new());
+        let result2: Result<&str, PreDeltaRetryError<&str>> = execute_pre_delta_with_retry(
+            &cumulative_policy,
+            &cancel,
+            &clock,
+            |delay| {
+                sleeps2.borrow_mut().push(delay);
+                std::future::ready(())
+            },
+            |attempt_num| {
+                *attempts2.borrow_mut() += 1;
+                async move {
+                    if attempt_num == 1 {
+                        PreDeltaAttemptOutcome::RetryableError {
+                            error: "http 429 first",
+                            emitted_any_delta: false,
+                            retry_after: Some(Duration::from_secs(20)),
+                        }
+                    } else {
+                        PreDeltaAttemptOutcome::RetryableError {
+                            error: "http 429 second",
+                            emitted_any_delta: false,
+                            retry_after: Some(Duration::from_secs(25)),
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(result2, Err(PreDeltaRetryError::Attempt("http 429 second")));
+        assert_eq!(*attempts2.borrow(), 2);
+        assert_eq!(*sleeps2.borrow(), vec![Duration::from_secs(20)]);
     }
 }

@@ -11,11 +11,13 @@
 //!   tests run instantaneously and deterministically.
 
 mod executor;
+mod gate;
 mod http_date;
 
 use std::{collections::BTreeMap, time::Duration};
 
 use oms_contracts::{ContentBlock, ProviderFinishReason, ProviderTurnResult};
+use oms_sdk::SdkError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use self::http_date::header_value_ignore_ascii_case;
@@ -23,6 +25,12 @@ pub use self::{
     executor::{
         PreDeltaAttemptOutcome, PreDeltaRetryError, PreDeltaRetryHooks, RetryAttemptEvent,
         RetryKind, execute_pre_delta_with_retry, execute_pre_delta_with_retry_hooks,
+    },
+    gate::{
+        EventGate, MAX_STAGED_PRE_DELTA_EVENTS, PendingTurnCommit, RetrySleeper,
+        StreamReceiverClosed, TokioRetrySleeper, TurnAckTracker, classify_turn_completion,
+        flush_staged_events, is_observable_delta, is_retryable_sdk_error, run_pre_delta_turn,
+        sleep_or_receiver_closed, sleep_with_sleeper_or_closed,
     },
     http_date::{parse_retry_after, parse_retry_after_headers, parse_retry_after_ms},
 };
@@ -42,17 +50,21 @@ pub const HARD_MAX_TOTAL_WAIT: Duration = Duration::from_secs(300);
 /// Absolute hard upper bound on benign empty-completion retries per `CS-37`.
 pub const HARD_MAX_EMPTY_COMPLETION_RETRIES: u32 = 3;
 
+const DEFAULT_BASE_DELAY_MS: u64 = 500;
+const DEFAULT_MAX_DELAY_MS: u64 = 30_000;
+const DEFAULT_MAX_TOTAL_WAIT_MS: u64 = 60_000;
+
 /// Default total attempts (1 initial attempt + 3 transient retries).
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 4;
 
 /// Default initial backoff step before exponential doubling.
-pub const DEFAULT_BASE_DELAY: Duration = Duration::from_millis(500);
+pub const DEFAULT_BASE_DELAY: Duration = Duration::from_millis(DEFAULT_BASE_DELAY_MS);
 
 /// Default per-retry delay ceiling.
-pub const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(30);
+pub const DEFAULT_MAX_DELAY: Duration = Duration::from_millis(DEFAULT_MAX_DELAY_MS);
 
 /// Default cumulative wait budget across all retries of a single provider turn.
-pub const DEFAULT_MAX_TOTAL_WAIT: Duration = Duration::from_secs(60);
+pub const DEFAULT_MAX_TOTAL_WAIT: Duration = Duration::from_millis(DEFAULT_MAX_TOTAL_WAIT_MS);
 
 /// Default retry budget for benign empty completions before any assistant delta is emitted.
 pub const DEFAULT_EMPTY_COMPLETION_RETRIES: u32 = 2;
@@ -94,15 +106,15 @@ const fn default_max_attempts() -> u32 {
 }
 
 const fn default_base_delay_ms() -> u64 {
-    500
+    DEFAULT_BASE_DELAY_MS
 }
 
 const fn default_max_delay_ms() -> u64 {
-    30_000
+    DEFAULT_MAX_DELAY_MS
 }
 
 const fn default_max_total_wait_ms() -> u64 {
-    60_000
+    DEFAULT_MAX_TOTAL_WAIT_MS
 }
 
 const fn default_empty_completion_retries() -> u32 {
@@ -286,7 +298,7 @@ pub enum RetryableHttpOutcome {
     Retryable {
         /// Upstream HTTP status code.
         status: u16,
-        /// Optional server-supplied retry delay parsed from response headers and clamped to cap.
+        /// Optional server-supplied retry delay parsed from response headers (unclamped).
         retry_after: Option<Duration>,
     },
     /// Terminal / non-retryable HTTP failure (client rejection, zero-quota 429, or
@@ -309,6 +321,37 @@ impl RetryableHttpOutcome {
             Self::Retryable { retry_after, .. } => retry_after,
             Self::Success | Self::NonRetryable { .. } => None,
         }
+    }
+}
+
+/// Build a structured [`SdkError::ProviderRejected`] from a non-success [`RetryableHttpOutcome`]
+/// and scrubbed diagnostic `message` (`CS-85`).
+///
+/// Returns `None` when `outcome` is [`RetryableHttpOutcome::Success`].
+pub fn provider_rejected_from_http_outcome(
+    outcome: RetryableHttpOutcome,
+    context_overflow: bool,
+    message: impl Into<String>,
+) -> Option<SdkError> {
+    match outcome {
+        RetryableHttpOutcome::Success => None,
+        RetryableHttpOutcome::Retryable {
+            status,
+            retry_after,
+        } => Some(SdkError::ProviderRejected {
+            status,
+            retryable: true,
+            retry_after,
+            context_overflow,
+            message: message.into(),
+        }),
+        RetryableHttpOutcome::NonRetryable { status } => Some(SdkError::ProviderRejected {
+            status,
+            retryable: false,
+            retry_after: None,
+            context_overflow,
+            message: message.into(),
+        }),
     }
 }
 
@@ -338,7 +381,6 @@ pub fn classify_http_response(
     status: u16,
     headers: &BTreeMap<String, String>,
     now_unix_ms: u64,
-    policy: &RetryPolicy,
 ) -> RetryableHttpOutcome {
     if (200..=299).contains(&status) {
         return RetryableHttpOutcome::Success;
@@ -350,7 +392,7 @@ pub fn classify_http_response(
             return RetryableHttpOutcome::NonRetryable { status };
         }
         if trimmed.eq_ignore_ascii_case("true") {
-            let retry_after = parse_retry_after_headers(headers, now_unix_ms, policy);
+            let retry_after = parse_retry_after_headers(headers, now_unix_ms);
             return RetryableHttpOutcome::Retryable {
                 status,
                 retry_after,
@@ -363,7 +405,7 @@ pub fn classify_http_response(
     }
 
     if is_retryable_http_status(status) {
-        let retry_after = parse_retry_after_headers(headers, now_unix_ms, policy);
+        let retry_after = parse_retry_after_headers(headers, now_unix_ms);
         RetryableHttpOutcome::Retryable {
             status,
             retry_after,
@@ -391,7 +433,9 @@ fn has_zero_rate_limit_header(headers: &BTreeMap<String, String>) -> bool {
 ///   exponential backoff across `[75%, 100%]` so concurrent clients do not re-converge while
 ///   never collapsing backoff to zero.
 /// - When `retry_after` is `Some(server_delay)`, the effective wait is
-///   `server_delay.max(jittered_backoff).min(policy.max_delay())`.
+///   `server_delay.max(jittered_backoff)` without shortening a server-requested delay below what
+///   the server demanded; callers compare the returned delay against `policy.max_delay()` and
+///   remaining `policy.max_total_wait()` and fail fast rather than retrying prematurely.
 pub fn compute_backoff_delay(
     attempt: u32,
     retry_after: Option<Duration>,
@@ -422,12 +466,8 @@ pub fn compute_backoff_delay(
         .saturating_add(BPS_DENOM / 2)
         / BPS_DENOM;
 
-    let effective_ms = retry_after
-        .map_or(jittered_ms, |server_delay| {
-            server_delay.as_millis().max(jittered_ms)
-        })
-        .min(max_ms);
-    Duration::from_millis(u64::try_from(effective_ms).unwrap_or(u64::MAX))
+    let jittered = Duration::from_millis(u64::try_from(jittered_ms).unwrap_or(u64::MAX));
+    retry_after.map_or(jittered, |server_delay| server_delay.max(jittered))
 }
 
 /// Returns `true` when `result` contains visible assistant output worth delivering:
@@ -498,6 +538,33 @@ impl EmptyCompletionRetryDecision {
     }
 }
 
+/// Returns `true` when `result` is a replay-safe benign empty completion eligible for
+/// empty-completion retry (`CS-85`).
+///
+/// A turn qualifies when:
+/// - no observable output delta was emitted downstream (`!emitted_any_delta`),
+/// - the turn produced no visible assistant content (`!has_visible_assistant_content(result)`),
+/// - `finish_reason == ProviderFinishReason::Stop`, and
+/// - non-reasoning output tokens (`output_tokens.saturating_sub(reasoning_tokens)`) are at most `1`
+///   (so thinking-only empty replies whose provider counts thought tokens inside `output_tokens`
+///   still qualify).
+pub fn is_benign_empty_completion(result: &ProviderTurnResult, emitted_any_delta: bool) -> bool {
+    if emitted_any_delta {
+        return false;
+    }
+    if has_visible_assistant_content(result) {
+        return false;
+    }
+    if result.finish_reason != ProviderFinishReason::Stop {
+        return false;
+    }
+    result
+        .usage
+        .output_tokens
+        .saturating_sub(result.usage.reasoning_tokens)
+        <= 1
+}
+
 /// Evaluate whether a completed [`ProviderTurnResult`] is a replay-safe benign empty completion
 /// eligible for retry under `policy`.
 pub fn evaluate_empty_completion_retry(
@@ -523,7 +590,12 @@ pub fn evaluate_empty_completion_retry(
             reason: EmptyCompletionSkipReason::NonStopFinishReason,
         };
     }
-    if result.usage.output_tokens > 1 {
+    if result
+        .usage
+        .output_tokens
+        .saturating_sub(result.usage.reasoning_tokens)
+        > 1
+    {
         return EmptyCompletionRetryDecision::DoNotRetry {
             reason: EmptyCompletionSkipReason::OutputTokensExceeded,
         };
@@ -659,10 +731,9 @@ mod tests {
             );
         }
 
-        let policy = RetryPolicy::default();
         let headers_no_retry = BTreeMap::from([("X-Should-Retry".to_owned(), "false".to_owned())]);
         assert_eq!(
-            classify_http_response(503, &headers_no_retry, 1_000, &policy),
+            classify_http_response(503, &headers_no_retry, 1_000),
             RetryableHttpOutcome::NonRetryable { status: 503 }
         );
 
@@ -671,7 +742,7 @@ mod tests {
             ("retry-after".to_owned(), "5".to_owned()),
         ]);
         assert_eq!(
-            classify_http_response(429, &headers_zero_quota, 1_000, &policy),
+            classify_http_response(429, &headers_zero_quota, 1_000),
             RetryableHttpOutcome::NonRetryable { status: 429 }
         );
 
@@ -680,10 +751,21 @@ mod tests {
             ("retry-after-ms".to_owned(), "6500".to_owned()),
         ]);
         assert_eq!(
-            classify_http_response(429, &headers_retry_after, 1_000, &policy),
+            classify_http_response(429, &headers_retry_after, 1_000),
             RetryableHttpOutcome::Retryable {
                 status: 429,
                 retry_after: Some(Duration::from_millis(6_500)),
+            }
+        );
+
+        // Long Retry-After is preserved unclamped so executors fail fast instead of retrying early.
+        let headers_long_retry_after =
+            BTreeMap::from([("Retry-After".to_owned(), "120".to_owned())]);
+        assert_eq!(
+            classify_http_response(429, &headers_long_retry_after, 1_000),
+            RetryableHttpOutcome::Retryable {
+                status: 429,
+                retry_after: Some(Duration::from_secs(120)),
             }
         );
     }
@@ -719,14 +801,15 @@ mod tests {
             compute_backoff_delay(u32::MAX, None, &policy, f64::NAN),
             Duration::from_secs(4)
         );
-        // Server Retry-After wins when larger than backoff, still clamped to max_delay.
+        // Server Retry-After wins when larger than backoff and is never shortened below what the
+        // server requested (callers enforce max_delay / max_total_wait by failing fast).
         assert_eq!(
             compute_backoff_delay(0, Some(Duration::from_secs(3)), &policy, 0.0),
             Duration::from_secs(3)
         );
         assert_eq!(
             compute_backoff_delay(0, Some(Duration::from_secs(60)), &policy, 0.0),
-            Duration::from_secs(4)
+            Duration::from_secs(60)
         );
         // Zero/past Retry-After falls back to jittered backoff instead of tight-looping.
         assert_eq!(
@@ -770,13 +853,24 @@ mod tests {
             }
         );
 
-        // Substantive output tokens (> 1) skip retry.
+        // Substantive non-reasoning output tokens (> 1) skip retry.
         let high_tokens = empty_turn(ProviderFinishReason::Stop, 42);
+        assert!(!is_benign_empty_completion(&high_tokens, false));
         assert_eq!(
             evaluate_empty_completion_retry(&high_tokens, false, 0, Duration::ZERO, &policy, 1.0),
             EmptyCompletionRetryDecision::DoNotRetry {
                 reason: EmptyCompletionSkipReason::OutputTokensExceeded,
             }
+        );
+
+        // Thinking-only empty replies whose provider counts reasoning tokens inside output_tokens
+        // still qualify as benign empty completions.
+        let mut thinking_only = empty_turn(ProviderFinishReason::Stop, 250);
+        thinking_only.usage.reasoning_tokens = 250;
+        assert!(is_benign_empty_completion(&thinking_only, false));
+        assert!(
+            evaluate_empty_completion_retry(&thinking_only, false, 0, Duration::ZERO, &policy, 1.0)
+                .should_retry()
         );
 
         // Visible text, image, or tool call counts as visible output.

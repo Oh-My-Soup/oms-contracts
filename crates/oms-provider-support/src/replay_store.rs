@@ -5,8 +5,7 @@ use std::{
     sync::{PoisonError, RwLock, RwLockReadGuard},
 };
 
-use oms_contracts::{BlobDigestMismatch, BlobRef, ContentDigest, ContractError};
-use thiserror::Error;
+use oms_contracts::{BlobRef, BlobVerificationError, ContentDigest, ContractError};
 
 /// Content-addressed blob store used to persist and resolve immutable
 /// [`oms_contracts::ReplayAttachment`] payloads referenced by [`BlobRef`].
@@ -59,24 +58,9 @@ impl ReplayPayloadStore for InMemoryReplayPayloadStore {
     }
 }
 
-/// A stored replay payload does not match the digest in its reference.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("digest mismatch for {blob_ref}: expected {expected}, got {actual}")]
-pub struct ReplayDigestMismatch {
-    pub blob_ref: BlobRef,
-    pub expected: String,
-    pub actual: String,
-}
-
-impl From<BlobDigestMismatch> for ReplayDigestMismatch {
-    fn from(mismatch: BlobDigestMismatch) -> Self {
-        Self {
-            blob_ref: mismatch.blob_ref,
-            expected: mismatch.expected,
-            actual: mismatch.actual.as_hex().to_owned(),
-        }
-    }
-}
+/// A stored replay payload does not match the digest in its reference, or its reference is not
+/// `blob:sha256:` content-addressed.
+pub type ReplayDigestMismatch = BlobVerificationError;
 
 /// Content-address raw payload bytes with SHA-256 (`blob:sha256:<hex>`) and persist them
 /// in `store` (if provided).
@@ -92,8 +76,10 @@ pub fn store_verified_payload(
     Ok(blob_ref)
 }
 
-/// Load raw payload bytes from `store` and verify SHA-256 integrity whenever `blob_ref`
-/// carries a `blob:sha256:<hex>` content digest.
+/// Load raw payload bytes from `store` and verify SHA-256 integrity against `blob_ref`.
+///
+/// Fails closed (`CS-34`) when `blob_ref` is not `blob:sha256:<hex>` content-addressed or when
+/// the stored bytes do not match the digest in `blob_ref`.
 pub fn load_verified_payload(
     store: &dyn ReplayPayloadStore,
     blob_ref: &BlobRef,
@@ -135,5 +121,15 @@ mod tests {
         let malformed = BlobRef::new("blob:sha256:not-hex").unwrap();
         store.store_bytes(malformed.clone(), b"payload".to_vec());
         assert!(load_verified_payload(&store, &malformed).is_err());
+
+        let non_sha256 = BlobRef::new("blob:sha512:00").unwrap();
+        store.store_bytes(non_sha256.clone(), b"payload".to_vec());
+        let non_sha256_err = load_verified_payload(&store, &non_sha256).unwrap_err();
+        assert_eq!(
+            non_sha256_err,
+            BlobVerificationError::NotContentAddressed {
+                blob_ref: non_sha256,
+            }
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! Logical OMS model roles and context compaction modes
-//! (RFC-0001 §4.4 Slot 1, Wave 0 additive contracts).
+//! (RFC-0001 §4.4 Slot 1).
 
 use std::{fmt, str::FromStr};
 

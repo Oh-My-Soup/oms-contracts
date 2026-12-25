@@ -145,7 +145,8 @@ pub struct HostFsStatResponse {
 /// Brokered glob pattern search request routed through [`crate::HostCapProxy`].
 ///
 /// Matches relative paths beneath `root_handle` / `relative_path` against `pattern`
-/// with explicit result bounds and fencing-epoch revalidation.
+/// with explicit result bounds and fencing-epoch revalidation. Brokers skip `.git` and
+/// entries ignored by `.gitignore` files below the search root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFsGlobRequest {
     pub root_handle: ResourceHandleId,
@@ -177,12 +178,16 @@ pub struct HostFsGlobEntry {
 pub struct HostFsGlobResponse {
     pub entries: Vec<HostFsGlobEntry>,
     pub truncated: bool,
+    /// Number of directories or entries skipped due to errors (e.g. unreadable or symlinked paths).
+    #[serde(default)]
+    pub skipped_entries: u64,
 }
 
 /// Brokered bounded content search (`grep`) request routed through [`crate::HostCapProxy`].
 ///
 /// Searches regular files beneath `root_handle` / `relative_path` with explicit match,
-/// per-file size, and fencing-epoch bounds (`CS-37`, RFC-0001 §4.3).
+/// per-file size, and fencing-epoch bounds (`CS-37`, RFC-0001 §4.3). Brokers skip `.git` and
+/// entries ignored by `.gitignore` files below the search root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFsGrepRequest {
     pub root_handle: ResourceHandleId,
@@ -232,6 +237,10 @@ pub struct HostFsGrepResponse {
     /// Number of regular files scanned before completing or truncating.
     #[serde(default)]
     pub files_scanned: u64,
+    /// Number of files or directories skipped during the search (including unreadable/symlinked
+    /// paths and files exceeding the configured per-file size limit).
+    #[serde(default)]
+    pub skipped_entries: u64,
 }
 
 #[cfg(test)]
@@ -258,6 +267,7 @@ mod tests {
                 byte_size: 128,
             }],
             truncated: false,
+            skipped_entries: 1,
         };
         let glob_roundtrip: HostFsGlobResponse =
             serde_json::from_str(&serde_json::to_string(&glob).unwrap()).unwrap();
@@ -272,6 +282,7 @@ mod tests {
             }],
             truncated: true,
             files_scanned: 3,
+            skipped_entries: 2,
         };
         let grep_roundtrip: HostFsGrepResponse =
             serde_json::from_str(&serde_json::to_string(&grep).unwrap()).unwrap();

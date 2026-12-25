@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use oms_contracts::BlobRef;
+use oms_contracts::{BlobRef, BlobVerificationError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -155,6 +155,14 @@ pub enum ImageEncodeError {
     #[error("image payload missing for {blob_ref}")]
     MissingPayload {
         /// Unresolved [`BlobRef`].
+        blob_ref: BlobRef,
+    },
+
+    /// Image reference did not carry a `blob:sha256:` content digest, so integrity could not be
+    /// verified (`CS-34`).
+    #[error("image blob reference {blob_ref} is not SHA-256 content-addressed")]
+    NotContentAddressed {
+        /// Non-SHA-256 [`BlobRef`].
         blob_ref: BlobRef,
     },
 
@@ -558,7 +566,14 @@ pub fn resolve_and_encode_image_ref_with_limit(
 
     blob_ref
         .verify_sha256_bytes(&bytes)
-        .map_err(ReplayDigestMismatch::from)?;
+        .map_err(|err| match err {
+            BlobVerificationError::NotContentAddressed { blob_ref } => {
+                ImageEncodeError::NotContentAddressed { blob_ref }
+            }
+            BlobVerificationError::Mismatch(mismatch) => {
+                ImageEncodeError::DigestMismatch(ReplayDigestMismatch::from(mismatch))
+            }
+        })?;
 
     Ok(EncodedImageBlock {
         media_type: parsed_mime,
@@ -791,7 +806,7 @@ mod tests {
         assert_eq!(counter.calls.load(Ordering::Relaxed), 0);
 
         // Effective limit passed to resolver is clamped to MAX_INLINE_IMAGE_BYTES.
-        let ok_ref = BlobRef::new("blob:ok").unwrap();
+        let ok_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&[1, 2, 3]));
         resolve_and_encode_image_ref_with_limit(&ok_ref, "image/png", &counter, usize::MAX, None)
             .unwrap();
         assert_eq!(
@@ -800,6 +815,17 @@ mod tests {
         );
         resolve_and_encode_image_ref_with_limit(&ok_ref, "image/png", &counter, 16, None).unwrap();
         assert_eq!(counter.last_limit.load(Ordering::Relaxed), 16);
+
+        // Non-SHA-256 blob references fail closed (CS-34).
+        for unverified in ["blob:ok", "blob:sha512:00", "blob:mode:plan"] {
+            let unverified_ref = BlobRef::new(unverified).unwrap();
+            assert_eq!(
+                resolve_and_encode_image_ref(&unverified_ref, "image/png", &counter, None),
+                Err(ImageEncodeError::NotContentAddressed {
+                    blob_ref: unverified_ref,
+                })
+            );
+        }
 
         let payload = b"jpeg-bytes".to_vec();
         let digest = ContentDigest::sha256_of(&payload);
