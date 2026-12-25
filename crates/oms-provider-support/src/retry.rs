@@ -17,6 +17,7 @@ mod http_date;
 use std::{collections::BTreeMap, time::Duration};
 
 use oms_contracts::{ContentBlock, ProviderFinishReason, ProviderTurnResult};
+use oms_sdk::SdkError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use self::http_date::header_value_ignore_ascii_case;
@@ -320,6 +321,37 @@ impl RetryableHttpOutcome {
             Self::Retryable { retry_after, .. } => retry_after,
             Self::Success | Self::NonRetryable { .. } => None,
         }
+    }
+}
+
+/// Build a structured [`SdkError::ProviderRejected`] from a non-success [`RetryableHttpOutcome`]
+/// and scrubbed diagnostic `message` (`CS-85`).
+///
+/// Returns `None` when `outcome` is [`RetryableHttpOutcome::Success`].
+pub fn provider_rejected_from_http_outcome(
+    outcome: RetryableHttpOutcome,
+    context_overflow: bool,
+    message: impl Into<String>,
+) -> Option<SdkError> {
+    match outcome {
+        RetryableHttpOutcome::Success => None,
+        RetryableHttpOutcome::Retryable {
+            status,
+            retry_after,
+        } => Some(SdkError::ProviderRejected {
+            status,
+            retryable: true,
+            retry_after,
+            context_overflow,
+            message: message.into(),
+        }),
+        RetryableHttpOutcome::NonRetryable { status } => Some(SdkError::ProviderRejected {
+            status,
+            retryable: false,
+            retry_after: None,
+            context_overflow,
+            message: message.into(),
+        }),
     }
 }
 

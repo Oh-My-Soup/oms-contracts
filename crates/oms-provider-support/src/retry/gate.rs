@@ -100,11 +100,14 @@ pub const fn is_observable_delta(event: &ProviderEvent) -> bool {
 /// retry (`CS-85`).
 ///
 /// - [`SdkError::ConnectionLost`] is retryable **only** when the caller guarantees no HTTP
-///   response has been received yet and no output delta was emitted (`R13`).
+///   response has been received yet and no output delta was emitted (`R13`). Retrying after
+///   `ConnectionLost` still carries duplicate-billing risk if the upstream server received the
+///   request before the socket dropped; we accept that risk here because transient pre-response
+///   resets are short-lived and the runtime has not yet observed any output delta.
 /// - [`SdkError::ProviderRejected`] defers to its structured `retryable` flag.
 /// - [`SdkError::TimedOut`] is **never** retried here because broker timeouts typically span
 ///   minutes after the request has already reached the upstream provider, where automatic retries
-///   risk multi-minute stalls and duplicate billing.
+///   risk multi-minute stalls in addition to duplicate billing.
 /// - Cancellations, epoch/fence/capability denials, invalid arguments, and internal errors are
 ///   never retried.
 pub const fn is_retryable_sdk_error(error: &SdkError) -> bool {
@@ -346,7 +349,11 @@ pub fn classify_turn_completion<E>(
 }
 
 /// Execute a streaming provider turn under [`execute_pre_delta_with_retry`] with a shared
-/// [`TurnAckTracker`], receiver-close-aware retry sleeps, and staged-event commit flushing.
+/// [`TurnAckTracker`], whole-turn `event_tx.closed()` racing, and staged-event commit flushing.
+///
+/// Racing the entire turn (both active attempts and retry waits) against `event_tx.closed()`
+/// guarantees that dropping the downstream event receiver aborts immediately with
+/// `map_closed(StreamReceiverClosed)` and never starts subsequent retry attempts.
 #[expect(
     clippy::too_many_arguments,
     reason = "orchestrates retry policy, cancellation, clock, sleeper, event sink, error mappers, and attempt closure"
@@ -365,16 +372,36 @@ where
     F: FnMut(u32, TurnAckTracker) -> Fut,
     Fut: Future<Output = PreDeltaAttemptOutcome<PendingTurnCommit, E>>,
 {
+    if event_tx.is_closed() {
+        return Err(map_closed(StreamReceiverClosed));
+    }
     let ack_tracker = TurnAckTracker::new();
-    let commit = execute_pre_delta_with_retry(
-        policy,
-        cancel,
-        clock,
-        |delay| sleep_with_sleeper_or_closed(sleeper, delay, event_tx),
-        |attempt_number| attempt(attempt_number, ack_tracker.clone()),
-    )
-    .await
-    .map_err(&mut map_retry_error)?;
+    let raced = {
+        let mut turn_fut = pin!(execute_pre_delta_with_retry(
+            policy,
+            cancel,
+            clock,
+            |delay| sleep_with_sleeper_or_closed(sleeper, delay, event_tx),
+            |attempt_number| attempt(attempt_number, ack_tracker.clone()),
+        ));
+        let mut closed_fut = pin!(event_tx.closed());
+        poll_fn(|cx| {
+            if closed_fut.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(None));
+            }
+            match turn_fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(commit)) => Poll::Ready(Ok(commit)),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(Some(err))),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    };
+    let commit = match raced {
+        Ok(commit) => commit,
+        Err(Some(err)) => return Err(map_retry_error(err)),
+        Err(None) => return Err(map_closed(StreamReceiverClosed)),
+    };
 
     commit.commit(event_tx).await.map_err(&mut map_closed)
 }
@@ -524,6 +551,76 @@ mod tests {
         let (tx, rx) = mpsc::channel::<ProviderEvent>(1);
         drop(rx);
         sleep_with_sleeper_or_closed(&PendingSleeper, Duration::from_secs(300), &tx).await;
+    }
+
+    #[tokio::test]
+    async fn run_pre_delta_turn_stops_immediately_when_receiver_drops_during_retry_wait() {
+        struct SignallingSleeper {
+            entered: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl RetrySleeper for SignallingSleeper {
+            async fn sleep(&self, _duration: Duration) {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+
+        let clock = FixedClock::new(10_000);
+        let cancel = CancelSignal::never();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let sleeper = SignallingSleeper {
+            entered: Arc::clone(&entered),
+        };
+        let policy = RetryPolicy::default()
+            .with_max_attempts(4)
+            .with_max_delay(Duration::from_secs(30))
+            .with_max_total_wait(Duration::from_secs(60));
+        let (tx, rx) = mpsc::channel(16);
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+        // Drop the receiver ONLY AFTER attempt 1 has failed with 429 Retry-After: 20s and entered
+        // the retry sleep — `run_pre_delta_turn` must abort with `StreamReceiverClosed` immediately
+        // and NEVER launch attempt 2, 3, or 4.
+        let entered_wait = Arc::clone(&entered);
+        let drop_task = tokio::spawn(async move {
+            entered_wait.notified().await;
+            drop(rx);
+        });
+
+        let attempts_ref = Arc::clone(&attempts);
+        let err: Result<ProviderTurnResult, &'static str> = run_pre_delta_turn(
+            &policy,
+            &cancel,
+            &clock,
+            &sleeper,
+            &tx,
+            |retry_err| match retry_err {
+                PreDeltaRetryError::Cancelled => "cancelled",
+                PreDeltaRetryError::Attempt(inner) => inner,
+            },
+            |_| "closed",
+            |_attempt_num, _ack_tracker| {
+                attempts_ref.fetch_add(1, Ordering::SeqCst);
+                async {
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error: "rate_limited",
+                        retry_after: Some(Duration::from_secs(20)),
+                        emitted_any_delta: false,
+                    }
+                }
+            },
+        )
+        .await;
+
+        drop_task.await.unwrap();
+        assert_eq!(err, Err("closed"));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "dropping the receiver during retry wait must never start subsequent attempts"
+        );
     }
 
     #[test]

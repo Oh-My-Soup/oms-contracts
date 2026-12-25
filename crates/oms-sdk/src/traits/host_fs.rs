@@ -145,7 +145,8 @@ pub struct HostFsStatResponse {
 /// Brokered glob pattern search request routed through [`crate::HostCapProxy`].
 ///
 /// Matches relative paths beneath `root_handle` / `relative_path` against `pattern`
-/// with explicit result bounds and fencing-epoch revalidation.
+/// with explicit result bounds and fencing-epoch revalidation. Brokers skip `.git` and
+/// entries ignored by `.gitignore` files below the search root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFsGlobRequest {
     pub root_handle: ResourceHandleId,
@@ -177,7 +178,7 @@ pub struct HostFsGlobEntry {
 pub struct HostFsGlobResponse {
     pub entries: Vec<HostFsGlobEntry>,
     pub truncated: bool,
-    /// Number of directories or entries skipped due to errors (e.g. unreadable paths).
+    /// Number of directories or entries skipped due to errors (e.g. unreadable or symlinked paths).
     #[serde(default)]
     pub skipped_entries: u64,
 }
@@ -185,7 +186,8 @@ pub struct HostFsGlobResponse {
 /// Brokered bounded content search (`grep`) request routed through [`crate::HostCapProxy`].
 ///
 /// Searches regular files beneath `root_handle` / `relative_path` with explicit match,
-/// per-file size, and fencing-epoch bounds (`CS-37`, RFC-0001 §4.3).
+/// per-file size, and fencing-epoch bounds (`CS-37`, RFC-0001 §4.3). Brokers skip `.git` and
+/// entries ignored by `.gitignore` files below the search root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFsGrepRequest {
     pub root_handle: ResourceHandleId,
@@ -235,7 +237,8 @@ pub struct HostFsGrepResponse {
     /// Number of regular files scanned before completing or truncating.
     #[serde(default)]
     pub files_scanned: u64,
-    /// Number of unreadable files or directories skipped during the search.
+    /// Number of files or directories skipped during the search (including unreadable/symlinked
+    /// paths and files exceeding the configured per-file size limit).
     #[serde(default)]
     pub skipped_entries: u64,
 }

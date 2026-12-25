@@ -65,7 +65,8 @@ pub use retry::{
     execute_pre_delta_with_retry_hooks, flush_staged_events, has_visible_assistant_content,
     is_benign_empty_completion, is_observable_delta, is_retryable_http_status,
     is_retryable_sdk_error, parse_retry_after, parse_retry_after_headers, parse_retry_after_ms,
-    run_pre_delta_turn, sleep_or_receiver_closed, sleep_with_sleeper_or_closed,
+    provider_rejected_from_http_outcome, run_pre_delta_turn, sleep_or_receiver_closed,
+    sleep_with_sleeper_or_closed,
 };
 pub use scrub::{
     REDACTED_CREDENTIAL, scrub_error_label, scrub_error_message, scrub_raw_body_excerpt,

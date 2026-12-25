@@ -269,6 +269,11 @@ pub trait Provider: Send + Sync {
     ) -> Result<ProjectionConstraints, SdkError>;
 
     /// Execute a streaming provider turn over a frozen [`ProviderRequestPlan`].
+    ///
+    /// Upstream HTTP rejections (e.g. `429`, `5xx`, or context-window overflow `400`) should be
+    /// returned as [`SdkError::ProviderRejected`] so the runtime can apply structured pre-delta
+    /// retry, fallback, `Retry-After` handling, and overflow compaction without scraping error
+    /// text.
     async fn stream_turn(
         &self,
         plan: ProviderRequestPlan,
@@ -279,21 +284,43 @@ pub trait Provider: Send + Sync {
     /// [`ProviderRequestPlan`] with additive [`oms_contracts::ModelRequestOptions`].
     ///
     /// Taking [`ProviderRequestEnvelope`] ensures the runtime can bind both the plan and request
-    /// options into the sealed `plan_digest` and durable journal entry before dispatch. The
-    /// default implementation validates the envelope fail-closed, rejects non-default options so
-    /// unsupported controls are never silently dropped (`CS-34`), and delegates default-option
-    /// envelopes to [`Self::stream_turn`].
+    /// options into the sealed `plan_digest` and durable journal entry before dispatch.
+    ///
+    /// Implementations (including this default) must validate the envelope fail-closed and reject
+    /// any unsupported [`oms_contracts::SamplingParams`] field with [`SdkError::InvalidArgument`]
+    /// naming the rejected field(s) so requested decoding bounds are never silently dropped
+    /// (`CS-34`). Advisory hints (`service_tier`, `cache_retention`) and routing metadata
+    /// (`model_role`) may be safely ignored by providers that do not expose them.
     async fn stream_turn_with_options(
         &self,
         envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
         envelope.validate()?;
-        if !envelope.options.is_default() {
-            return Err(SdkError::InvalidArgument(format!(
-                "provider `{}` does not support non-default request options",
-                self.provider_id()
-            )));
+        if let Some(sampling) = &envelope.options.sampling {
+            if !sampling.is_empty() {
+                let mut unsupported = Vec::new();
+                if sampling.temperature().is_some() {
+                    unsupported.push("sampling.temperature");
+                }
+                if sampling.top_p().is_some() {
+                    unsupported.push("sampling.top_p");
+                }
+                if sampling.top_k().is_some() {
+                    unsupported.push("sampling.top_k");
+                }
+                if sampling.max_output_tokens().is_some() {
+                    unsupported.push("sampling.max_output_tokens");
+                }
+                if !sampling.stop_sequences().is_empty() {
+                    unsupported.push("sampling.stop_sequences");
+                }
+                return Err(SdkError::InvalidArgument(format!(
+                    "provider `{}` does not support sampling option(s): {}",
+                    self.provider_id(),
+                    unsupported.join(", ")
+                )));
+            }
         }
         self.stream_turn(envelope.plan, event_tx).await
     }
@@ -766,17 +793,41 @@ mod tests {
             .unwrap();
         assert_eq!(result.response_id.as_deref(), Some("resp-1"));
 
-        let non_default = ModelRequestOptions::new()
+        // Advisory hints (`service_tier`, `cache_retention`) and `model_role` metadata may be
+        // safely ignored by the default implementation.
+        let hints_only = ModelRequestOptions::new()
             .with_service_tier(ServiceTier::Fast)
             .with_cache_retention(CacheRetention::Ephemeral)
-            .with_sampling(SamplingParams::new().with_temperature(0.5).unwrap())
+            .with_model_role(oms_contracts::ModelRole::Smol);
+        let (tx_hints, _rx_hints) = mpsc::channel(4);
+        let hints_result = provider
+            .stream_turn_with_options(plan.clone().with_options(hints_only), tx_hints)
+            .await
             .unwrap();
-        let envelope = plan.with_options(non_default);
+        assert_eq!(hints_result.response_id.as_deref(), Some("resp-1"));
+
+        // Unsupported sampling parameters must fail closed and name the rejected field(s).
+        let with_sampling = ModelRequestOptions::new()
+            .with_sampling(
+                SamplingParams::new()
+                    .with_temperature(0.5)
+                    .unwrap()
+                    .with_max_output_tokens(256)
+                    .unwrap(),
+            )
+            .unwrap();
+        let envelope = plan.with_options(with_sampling);
         let (tx2, _rx2) = mpsc::channel(4);
         let err = provider
             .stream_turn_with_options(envelope, tx2)
             .await
             .unwrap_err();
-        assert!(matches!(err, SdkError::InvalidArgument(_)));
+        match err {
+            SdkError::InvalidArgument(msg) => {
+                assert!(msg.contains("sampling.temperature"), "got: {msg}");
+                assert!(msg.contains("sampling.max_output_tokens"), "got: {msg}");
+            }
+            other => panic!("expected InvalidArgument naming sampling fields, got {other:?}"),
+        }
     }
 }
