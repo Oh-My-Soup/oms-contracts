@@ -288,7 +288,16 @@ impl EndpointInner {
     /// Queue a control frame. The queue has room for everything that a peer within its limits can
     /// cause, so a full queue means that the peer stopped reading.
     pub(super) fn enqueue_control_nonblocking(&self, env: Envelope) -> Result<(), WireError> {
-        match self.control_tx.try_send(env) {
+        self.finish_control_enqueue(&self.control_tx.try_send(env))
+    }
+
+    /// Translate the outcome of a synchronous `control_tx.try_send` called under `lock_state()`,
+    /// performing teardown outside the state mutex on backpressure.
+    pub(super) fn finish_control_enqueue(
+        &self,
+        result: &Result<(), mpsc::error::TrySendError<Envelope>>,
+    ) -> Result<(), WireError> {
+        match result {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.fault_and_teardown(0, &WireError::ControlQueueBackpressure);

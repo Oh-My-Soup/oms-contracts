@@ -175,7 +175,7 @@ impl InboundInvocation {
     /// Remove the stream and queue its terminal frame.
     fn end_stream(&self, terminal: proto::Envelope) -> Result<(), WireError> {
         let inner = &self.context.inner;
-        {
+        let queued = {
             let mut st = inner.lock_state();
             st.check_open()?;
             if st.inbound_streams.remove(&self.request_id()).is_none() {
@@ -183,8 +183,13 @@ impl InboundInvocation {
                     "inbound stream already terminated".into(),
                 ));
             }
-        }
-        inner.enqueue_control_nonblocking(terminal)
+            inner.control_tx.try_send(terminal)
+        };
+        // Helper tasks that still hold a context handle must not wait for window credit or
+        // cancellation on a stream that is gone: their write deadline would tear down the whole
+        // connection.
+        self.context.cancel_notify.notify_waiters();
+        inner.finish_control_enqueue(&queued)
     }
 }
 
@@ -209,9 +214,6 @@ impl Drop for InboundInvocation {
             WireFaultCode::OutcomeUnknown,
             "the call handler stopped before it sent a result; it may have panicked",
         ));
-        // Helper tasks that still hold a context handle must not wait for window credit on a
-        // stream that is gone: their write deadline would tear down the whole connection.
-        self.context.cancel_notify.notify_waiters();
     }
 }
 
@@ -290,7 +292,7 @@ impl InboundInvocationContext {
         }
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        let (cb_req_id, env) = {
+        let (cb_req_id, queued) = {
             let mut st = inner.lock_state();
             st.check_open()?;
             if !st.inbound_streams.contains_key(&self.request_id) {
@@ -315,12 +317,15 @@ impl InboundInvocationContext {
                 }),
             );
             inner.check_outbound(&env)?;
-            st.outbound_callbacks.insert(id, reply_tx);
-            (id, env)
+            let queued = inner.control_tx.try_send(env);
+            if queued.is_ok() {
+                st.outbound_callbacks.insert(id, reply_tx);
+            }
+            (id, queued)
         };
 
-        // A failed enqueue has torn the endpoint down, which removed the callback.
-        inner.enqueue_control_nonblocking(env)?;
+        // A failed enqueue tears the endpoint down (or reports the existing close reason).
+        inner.finish_control_enqueue(&queued)?;
 
         match tokio::time::timeout(inner.deadlines.callback_deadline, reply_rx).await {
             Ok(Ok(result)) => result,
