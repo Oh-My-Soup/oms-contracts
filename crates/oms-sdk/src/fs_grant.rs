@@ -214,21 +214,15 @@ pub fn authorize_fs_stat(
 /// Whether one of `granted_capabilities` allows running a glob search (`fs_glob`) anchored at
 /// `req_path`.
 ///
-/// Because [`HostFsGlobRequest`](crate::HostFsGlobRequest) carries no non-recursive depth bound
-/// and brokers recursively walk directory targets without per-file extension filtering (exposing
-/// entry paths, kinds, and byte sizes), authorization fails closed (`CS-34`) unless a matching
-/// [`CapabilitySpec::FsRead`] grant:
-/// - matches `req_root` and contains `req_path` within `subpath`;
-/// - permits both `allow_list_dir` and `allow_subdirectories` (regardless of `_recursive`, which
-///   is retained for backward compatibility; non-recursive directory listing should use
-///   [`authorize_fs_list`]); and
-/// - has an empty `allowed_extensions` allow-list so disallowed files (such as `.env` or `.key`)
-///   cannot be probed for existence, kind, or byte size.
+/// [`HostFsGlobRequest`](crate::HostFsGlobRequest) cannot ask for a shallow search or filter by
+/// extension, and its response has the name, kind and size of every match in the tree. So
+/// authorization fails closed (`CS-34`) unless a matching [`CapabilitySpec::FsRead`] grant permits
+/// both `allow_list_dir` and `allow_subdirectories` and has an empty `allowed_extensions`
+/// allow-list.
 pub fn authorize_fs_glob(
     granted_capabilities: &[CapabilitySpec],
     req_root: &ResourceHandleId,
     req_path: &RelativeResourcePath,
-    _recursive: bool,
 ) -> bool {
     for cap in granted_capabilities {
         let CapabilitySpec::FsRead {
@@ -392,6 +386,40 @@ mod tests {
     }
 
     #[test]
+    fn a_glob_needs_a_grant_for_every_file_below_its_anchor() {
+        let root = ResourceHandleId::new("workspace").unwrap();
+        let anchor = RelativeResourcePath::parse("src").unwrap();
+        let whole_tree = FsConstraints {
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            ..FsConstraints::default()
+        };
+        let too_narrow = [
+            FsConstraints {
+                allow_list_dir: false,
+                ..whole_tree.clone()
+            },
+            FsConstraints {
+                allow_subdirectories: false,
+                ..whole_tree.clone()
+            },
+            FsConstraints {
+                allowed_extensions: vec![".rs".to_owned()],
+                ..whole_tree.clone()
+            },
+        ];
+
+        let may_glob = |constraints: &FsConstraints| {
+            let grants = grant("src", constraints.clone());
+            authorize_fs_glob(&grants, &root, &anchor)
+        };
+        assert!(may_glob(&whole_tree));
+        for constraints in &too_narrow {
+            assert!(!may_glob(constraints), "{constraints:?}");
+        }
+    }
+
+    #[test]
     fn stat_glob_and_grep_grants_enforce_prefix_list_depth_extension_and_size_bounds() {
         let root = ResourceHandleId::new("workspace").unwrap();
         let shallow_no_list = grant(
@@ -430,8 +458,6 @@ mod tests {
         assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_key));
         assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_dir));
         assert!(!authorize_fs_stat(&ext_restricted_stat, &root, &src_sub));
-
-        assert!(!authorize_fs_glob(&shallow_no_list, &root, &src_dir, false));
 
         // `fs_grep` denies every target unless both `allow_list_dir` and `allow_subdirectories`
         // are granted.
@@ -539,7 +565,7 @@ mod tests {
                 ..FsConstraints::default()
             },
         );
-        assert!(authorize_fs_glob(&recursive_grant, &root, &src_dir, true));
+        assert!(authorize_fs_glob(&recursive_grant, &root, &src_dir));
         assert!(authorize_fs_grep(&recursive_grant, &root, &src_dir, None));
         assert!(authorize_fs_grep(
             &recursive_grant,
@@ -547,7 +573,7 @@ mod tests {
             &src_file,
             Some(4096)
         ));
-        assert!(!authorize_fs_glob(&recursive_grant, &root, &outside, true));
+        assert!(!authorize_fs_glob(&recursive_grant, &root, &outside));
         assert!(!authorize_fs_grep(&recursive_grant, &root, &outside, None));
     }
 
@@ -560,8 +586,8 @@ mod tests {
         let outside = RelativeResourcePath::parse("other").unwrap();
 
         // Non-recursive grant (`allow_subdirectories: false`) must fail closed even when
-        // `_recursive = false` and `req_path == subpath`, because `HostFsGlobRequest` has no
-        // non-recursive bound and brokers always walk recursively.
+        // `req_path == subpath`, because `HostFsGlobRequest` has no non-recursive bound and
+        // brokers always walk recursively.
         let list_no_subdirs = grant(
             "src",
             FsConstraints {
@@ -571,12 +597,10 @@ mod tests {
             },
         );
         for path in [&src_dir, &src_sub] {
-            for recursive in [false, true] {
-                assert!(
-                    !authorize_fs_glob(&list_no_subdirs, &root, path, recursive),
-                    "expected fs_glob denial without allow_subdirectories for {path} (recursive={recursive})"
-                );
-            }
+            assert!(
+                !authorize_fs_glob(&list_no_subdirs, &root, path),
+                "expected fs_glob denial without allow_subdirectories for {path}"
+            );
         }
 
         // `allow_list_dir: false` must fail closed even when `allow_subdirectories: true`.
@@ -588,14 +612,7 @@ mod tests {
                 ..FsConstraints::default()
             },
         );
-        for recursive in [false, true] {
-            assert!(!authorize_fs_glob(
-                &subdirs_no_list,
-                &root,
-                &src_dir,
-                recursive
-            ));
-        }
+        assert!(!authorize_fs_glob(&subdirs_no_list, &root, &src_dir));
 
         // Extension-restricted grants must fail closed so disallowed files (e.g. `.env`, `.key`)
         // cannot be probed for existence, kind, or byte size via `fs_glob`.
@@ -609,16 +626,14 @@ mod tests {
             },
         );
         for path in [&src_dir, &src_sub] {
-            for recursive in [false, true] {
-                assert!(
-                    !authorize_fs_glob(&ext_restricted, &root, path, recursive),
-                    "expected fs_glob denial when allowed_extensions is non-empty for {path} (recursive={recursive})"
-                );
-            }
+            assert!(
+                !authorize_fs_glob(&ext_restricted, &root, path),
+                "expected fs_glob denial when allowed_extensions is non-empty for {path}"
+            );
         }
 
-        // Unrestricted recursive list grant permits `src` and nested `src/sub` (for both
-        // `_recursive` values), while denying outside paths and other root handles.
+        // Unrestricted recursive list grant permits `src` and nested `src/sub`, while denying
+        // outside paths and other root handles.
         let unrestricted = grant(
             "src",
             FsConstraints {
@@ -629,16 +644,9 @@ mod tests {
             },
         );
         for path in [&src_dir, &src_sub] {
-            for recursive in [false, true] {
-                assert!(authorize_fs_glob(&unrestricted, &root, path, recursive));
-            }
+            assert!(authorize_fs_glob(&unrestricted, &root, path));
         }
-        assert!(!authorize_fs_glob(&unrestricted, &root, &outside, false));
-        assert!(!authorize_fs_glob(
-            &unrestricted,
-            &other_root,
-            &src_dir,
-            true
-        ));
+        assert!(!authorize_fs_glob(&unrestricted, &root, &outside));
+        assert!(!authorize_fs_glob(&unrestricted, &other_root, &src_dir));
     }
 }

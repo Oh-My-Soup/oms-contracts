@@ -327,32 +327,31 @@ impl RetryableHttpOutcome {
 /// Build a structured [`SdkError::ProviderRejected`] from a non-success [`RetryableHttpOutcome`]
 /// and scrubbed diagnostic `message` (`CS-85`).
 ///
+/// A context overflow is never retryable, whatever `outcome` says, because the same request would
+/// overflow again.
+///
 /// Returns `None` when `outcome` is [`RetryableHttpOutcome::Success`].
 pub fn provider_rejected_from_http_outcome(
     outcome: RetryableHttpOutcome,
     context_overflow: bool,
     message: impl Into<String>,
 ) -> Option<SdkError> {
-    match outcome {
-        RetryableHttpOutcome::Success => None,
+    let (status, retryable, retry_after) = match outcome {
+        RetryableHttpOutcome::Success => return None,
         RetryableHttpOutcome::Retryable {
             status,
             retry_after,
-        } => Some(SdkError::ProviderRejected {
-            status,
-            retryable: true,
-            retry_after,
-            context_overflow,
-            message: message.into(),
-        }),
-        RetryableHttpOutcome::NonRetryable { status } => Some(SdkError::ProviderRejected {
-            status,
-            retryable: false,
-            retry_after: None,
-            context_overflow,
-            message: message.into(),
-        }),
-    }
+        } if !context_overflow => (status, true, retry_after),
+        RetryableHttpOutcome::Retryable { status, .. }
+        | RetryableHttpOutcome::NonRetryable { status } => (status, false, None),
+    };
+    Some(SdkError::ProviderRejected {
+        status,
+        retryable,
+        retry_after,
+        context_overflow,
+        message: message.into(),
+    })
 }
 
 /// Returns `true` when `status` is in the shared transient retryable HTTP status set:
@@ -767,6 +766,32 @@ mod tests {
                 status: 429,
                 retry_after: Some(Duration::from_secs(120)),
             }
+        );
+    }
+
+    #[test]
+    fn a_context_overflow_is_never_retryable() {
+        let transient = RetryableHttpOutcome::Retryable {
+            status: 429,
+            retry_after: Some(Duration::from_secs(2)),
+        };
+        let rejected = |context_overflow, retryable, retry_after| {
+            Some(SdkError::ProviderRejected {
+                status: 429,
+                retryable,
+                retry_after,
+                context_overflow,
+                message: "m".to_owned(),
+            })
+        };
+
+        assert_eq!(
+            provider_rejected_from_http_outcome(transient, false, "m"),
+            rejected(false, true, Some(Duration::from_secs(2)))
+        );
+        assert_eq!(
+            provider_rejected_from_http_outcome(transient, true, "m"),
+            rejected(true, false, None)
         );
     }
 
