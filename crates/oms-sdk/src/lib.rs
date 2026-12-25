@@ -10,6 +10,7 @@ pub mod contribution_resolver;
 pub mod error;
 pub mod fencing_epochs;
 pub mod fs_grant;
+pub mod hashline;
 pub mod rpc_tool;
 pub mod stdio_server;
 pub mod terminal_text;
@@ -26,8 +27,10 @@ pub use stdio_server::{parse_connection_epoch, run_stdio_server};
 pub use terminal_text::{is_bidi_control, sanitize_terminal_text};
 pub use traits::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, HostCapProxy, HostFsDirEntry,
-    HostFsListRequest, HostFsListResponse, HostFsReadRequest, HostFsReadResponse,
-    HostFsRemoveRequest, HostFsRenameRequest, HostFsWriteRequest, HostFsWriteResponse,
+    HostFsEntryKind, HostFsGlobEntry, HostFsGlobRequest, HostFsGlobResponse, HostFsGrepMatch,
+    HostFsGrepRequest, HostFsGrepResponse, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, HostFsRemoveRequest, HostFsRenameRequest,
+    HostFsStatRequest, HostFsStatResponse, HostFsWriteRequest, HostFsWriteResponse,
     HttpBrokerStreamResponse, HttpCredentialBroker, MemorySystem, Middleware, NoopProgressSink,
     ProgressReporter, ProgressSink, Provider, SessionStore, Tool, ToolExecutionContext,
     TrajectoryObserver, TrustedApprovalChannel,

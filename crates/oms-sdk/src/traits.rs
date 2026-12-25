@@ -1,117 +1,28 @@
 //! Async Rust traits for all 6 OMS v2 modular slots plus host security brokers
 //! (RFC-0001 §4.1, §4.3, §4.4).
 
+mod host_fs;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalDecision, ApprovalRequest, BlobRef, BranchId, CanonicalMessage, CapabilityEpoch,
-    CapabilitySpec, ConflictFootprint, ContentDigest, ExecutionContextScope, HttpBrokerRequest,
-    HttpBrokerResponse, JournalEntry, LeaseEpoch, LogicalCallId, MiddlewareProposal,
-    ModuleIdentity, PolicyEpoch, ProjectionConstraints, PromptContribution, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult, RelativeResourcePath, ResourceHandleId,
-    RetentionRecord, SessionHeader, SessionId, StorageFence, ToolDescriptor, ToolInvocation,
-    ToolOutput, ToolProgressUpdate, TrajectoryEvent,
+    ApprovalDecision, ApprovalRequest, BlobRef, BranchId, CanonicalMessage, CapabilitySpec,
+    ConflictFootprint, ContentDigest, ExecutionContextScope, HttpBrokerRequest, HttpBrokerResponse,
+    JournalEntry, LogicalCallId, MiddlewareProposal, ModuleIdentity, ProjectionConstraints,
+    PromptContribution, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
+    ProviderTurnResult, RetentionRecord, SessionHeader, SessionId, StorageFence, ToolDescriptor,
+    ToolInvocation, ToolOutput, ToolProgressUpdate, TrajectoryEvent,
 };
-use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
+pub use self::host_fs::{
+    HostFsDirEntry, HostFsEntryKind, HostFsGlobEntry, HostFsGlobRequest, HostFsGlobResponse,
+    HostFsGrepMatch, HostFsGrepRequest, HostFsGrepResponse, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, HostFsRemoveRequest, HostFsRenameRequest,
+    HostFsStatRequest, HostFsStatResponse, HostFsWriteRequest, HostFsWriteResponse,
+};
 use crate::error::SdkError;
-
-// ============================================================================
-// Brokered Filesystem Callback DTOs (Opaque Handle + Validated Relative Path)
-// ============================================================================
-
-/// Brokered filesystem read request routed through [`HostCapProxy`].
-///
-/// Uses an opaque [`ResourceHandleId`] + lexically validated [`RelativeResourcePath`]
-/// rather than raw OS paths, plus fencing epochs revalidated by the broker before I/O.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsReadRequest {
-    pub root_handle: ResourceHandleId,
-    pub relative_path: RelativeResourcePath,
-    pub offset: u64,
-    pub max_bytes: u32,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-/// Brokered filesystem read response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsReadResponse {
-    pub content: Vec<u8>,
-    pub eof: bool,
-    pub total_size: u64,
-}
-
-/// Brokered filesystem directory listing request routed through [`HostCapProxy`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsListRequest {
-    pub root_handle: ResourceHandleId,
-    pub relative_path: RelativeResourcePath,
-    pub max_entries: u32,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-/// Single entry returned by [`HostCapProxy::fs_list`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsDirEntry {
-    pub name: String,
-    pub is_dir: bool,
-    pub byte_size: u64,
-}
-
-/// Brokered filesystem directory listing response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsListResponse {
-    pub entries: Vec<HostFsDirEntry>,
-    pub truncated: bool,
-}
-
-/// Brokered atomic filesystem write request routed through [`HostCapProxy`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsWriteRequest {
-    pub root_handle: ResourceHandleId,
-    pub relative_path: RelativeResourcePath,
-    pub content: Vec<u8>,
-    pub create_parents: bool,
-    pub overwrite: bool,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-/// Brokered filesystem write response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsWriteResponse {
-    pub bytes_written: u64,
-}
-
-/// Brokered filesystem regular-file removal request routed through [`HostCapProxy`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsRemoveRequest {
-    pub root_handle: ResourceHandleId,
-    pub relative_path: RelativeResourcePath,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
-
-/// Brokered filesystem atomic regular-file rename/move request routed through [`HostCapProxy`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFsRenameRequest {
-    pub root_handle: ResourceHandleId,
-    pub from_path: RelativeResourcePath,
-    pub to_path: RelativeResourcePath,
-    pub create_parents: bool,
-    pub overwrite: bool,
-    pub lease_epoch: LeaseEpoch,
-    pub policy_epoch: PolicyEpoch,
-    pub capability_epoch: CapabilityEpoch,
-}
 
 // ============================================================================
 // Tool Execution Context Helpers (Cooperative Cancel + Flow-Controlled Progress)
@@ -358,11 +269,61 @@ pub trait Provider: Send + Sync {
     ) -> Result<ProjectionConstraints, SdkError>;
 
     /// Execute a streaming provider turn over a frozen [`ProviderRequestPlan`].
+    ///
+    /// Upstream HTTP rejections (e.g. `429`, `5xx`, or context-window overflow `400`) should be
+    /// returned as [`SdkError::ProviderRejected`] so the runtime can apply structured pre-delta
+    /// retry, fallback, `Retry-After` handling, and overflow compaction without scraping error
+    /// text.
     async fn stream_turn(
         &self,
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError>;
+
+    /// Execute a streaming provider turn over a frozen [`ProviderRequestEnvelope`] pairing a
+    /// [`ProviderRequestPlan`] with additive [`oms_contracts::ModelRequestOptions`].
+    ///
+    /// Taking [`ProviderRequestEnvelope`] ensures the runtime can bind both the plan and request
+    /// options into the sealed `plan_digest` and durable journal entry before dispatch.
+    ///
+    /// Implementations (including this default) must validate the envelope fail-closed and reject
+    /// any unsupported [`oms_contracts::SamplingParams`] field with [`SdkError::InvalidArgument`]
+    /// naming the rejected field(s) so requested decoding bounds are never silently dropped
+    /// (`CS-34`). Advisory hints (`service_tier`, `cache_retention`) and routing metadata
+    /// (`model_role`) may be safely ignored by providers that do not expose them.
+    async fn stream_turn_with_options(
+        &self,
+        envelope: ProviderRequestEnvelope,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        envelope.validate()?;
+        if let Some(sampling) = &envelope.options.sampling {
+            if !sampling.is_empty() {
+                let mut unsupported = Vec::new();
+                if sampling.temperature().is_some() {
+                    unsupported.push("sampling.temperature");
+                }
+                if sampling.top_p().is_some() {
+                    unsupported.push("sampling.top_p");
+                }
+                if sampling.top_k().is_some() {
+                    unsupported.push("sampling.top_k");
+                }
+                if sampling.max_output_tokens().is_some() {
+                    unsupported.push("sampling.max_output_tokens");
+                }
+                if !sampling.stop_sequences().is_empty() {
+                    unsupported.push("sampling.stop_sequences");
+                }
+                return Err(SdkError::InvalidArgument(format!(
+                    "provider `{}` does not support sampling option(s): {}",
+                    self.provider_id(),
+                    unsupported.join(", ")
+                )));
+            }
+        }
+        self.stream_turn(envelope.plan, event_tx).await
+    }
 }
 
 /// Slot 2 (`oms.memory`): Retrieval memory & retention backend.
@@ -542,6 +503,33 @@ pub trait HostCapProxy: Send + Sync {
             "fs_rename is not supported by this read-only HostCapProxy".into(),
         ))
     }
+
+    /// Retrieve metadata (`stat`) for a path beneath an authorized root handle.
+    ///
+    /// Default implementation fails closed with [`SdkError::CapabilityDenied`].
+    async fn fs_stat(&self, _req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_stat is not supported by this HostCapProxy".into(),
+        ))
+    }
+
+    /// Search for paths matching a glob pattern beneath an authorized root handle.
+    ///
+    /// Default implementation fails closed with [`SdkError::CapabilityDenied`].
+    async fn fs_glob(&self, _req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_glob is not supported by this HostCapProxy".into(),
+        ))
+    }
+
+    /// Search regular file contents beneath an authorized root handle.
+    ///
+    /// Default implementation fails closed with [`SdkError::CapabilityDenied`].
+    async fn fs_grep(&self, _req: HostFsGrepRequest) -> Result<HostFsGrepResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "fs_grep is not supported by this HostCapProxy".into(),
+        ))
+    }
 }
 
 /// Host capability proxy that denies every call with the same reason, for code that must run
@@ -577,6 +565,18 @@ impl HostCapProxy for DenyAllHostCapProxy {
     }
 
     async fn fs_rename(&self, _req: HostFsRenameRequest) -> Result<(), SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_stat(&self, _req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_glob(&self, _req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(self.reason.to_owned()))
+    }
+
+    async fn fs_grep(&self, _req: HostFsGrepRequest) -> Result<HostFsGrepResponse, SdkError> {
         Err(SdkError::CapabilityDenied(self.reason.to_owned()))
     }
 }
@@ -635,4 +635,199 @@ pub trait HttpCredentialBroker: Send + Sync {
 #[async_trait]
 pub trait TrustedApprovalChannel: Send + Sync {
     async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{
+        AttemptId, AuthorizationDomain, CacheRetention, CapabilityEpoch, LeaseEpoch,
+        ModelRequestOptions, PolicyEpoch, ProviderFinishReason, RelativeResourcePath,
+        ResourceHandleId, RunId, SamplingParams, ServiceTier, TokenUsage, TurnId,
+    };
+
+    use super::*;
+
+    struct MinimalReadOnlyProxy;
+
+    #[async_trait]
+    impl HostCapProxy for MinimalReadOnlyProxy {
+        async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+            Ok(HostFsReadResponse {
+                content: Vec::new(),
+                eof: true,
+                total_size: 0,
+            })
+        }
+
+        async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+            Ok(HostFsListResponse {
+                entries: Vec::new(),
+                truncated: false,
+            })
+        }
+    }
+
+    struct StubProvider;
+
+    #[async_trait]
+    impl Provider for StubProvider {
+        fn provider_id(&self) -> &'static str {
+            "stub"
+        }
+
+        async fn projection_constraints(
+            &self,
+            _plan: &ProviderRequestPlan,
+        ) -> Result<ProjectionConstraints, SdkError> {
+            Ok(ProjectionConstraints::default())
+        }
+
+        async fn stream_turn(
+            &self,
+            _plan: ProviderRequestPlan,
+            _event_tx: mpsc::Sender<ProviderEvent>,
+        ) -> Result<ProviderTurnResult, SdkError> {
+            Ok(ProviderTurnResult {
+                response_id: Some("resp-1".to_owned()),
+                assistant_content: Vec::new(),
+                tool_calls: Vec::new(),
+                finish_reason: ProviderFinishReason::Stop,
+                usage: TokenUsage::default(),
+                replay_attachments: Vec::new(),
+                continuation: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_host_cap_proxy_methods_fail_closed() {
+        let root = ResourceHandleId::new("workspace").unwrap();
+        let path = RelativeResourcePath::parse("src/lib.rs").unwrap();
+        let proxy = MinimalReadOnlyProxy;
+        let deny_all = DenyAllHostCapProxy::new("confined");
+
+        let stat_req = HostFsStatRequest {
+            root_handle: root.clone(),
+            relative_path: path.clone(),
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+        let glob_req = HostFsGlobRequest {
+            root_handle: root.clone(),
+            relative_path: RelativeResourcePath::root(),
+            pattern: "**/*.rs".to_owned(),
+            max_results: 32,
+            include_hidden: false,
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+        let grep_req = HostFsGrepRequest {
+            root_handle: root,
+            relative_path: path,
+            pattern: "HostCapProxy".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: Some("*.rs".to_owned()),
+            max_matches: 16,
+            max_file_bytes: Some(1024 * 1024),
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+
+        assert!(matches!(
+            proxy.fs_stat(stat_req.clone()).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            proxy.fs_glob(glob_req.clone()).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+        assert!(matches!(
+            proxy.fs_grep(grep_req.clone()).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+
+        assert_eq!(
+            deny_all.fs_stat(stat_req).await,
+            Err(SdkError::CapabilityDenied("confined".to_owned()))
+        );
+        assert_eq!(
+            deny_all.fs_glob(glob_req).await,
+            Err(SdkError::CapabilityDenied("confined".to_owned()))
+        );
+        assert_eq!(
+            deny_all.fs_grep(grep_req).await,
+            Err(SdkError::CapabilityDenied("confined".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_stream_turn_with_options_delegates_default_and_rejects_unsupported_options() {
+        let provider = StubProvider;
+        let plan = ProviderRequestPlan {
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            run_id: RunId::initial(),
+            turn_id: TurnId::initial(),
+            attempt_id: AttemptId::initial(),
+            model: "test-model".to_owned(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            rendered_contributions: Vec::new(),
+            replay_attachments: Vec::new(),
+            continuation: None,
+            projection_constraints: None,
+            cache_routing_key: None,
+            prefix_fingerprint: None,
+            authorization_domain: AuthorizationDomain::new("domain").unwrap(),
+            plan_digest: ContentDigest::sha256_of(b"plan"),
+        };
+        let default_envelope = plan.clone().with_options(ModelRequestOptions::new());
+        let (tx, _rx) = mpsc::channel(4);
+        let result = provider
+            .stream_turn_with_options(default_envelope, tx)
+            .await
+            .unwrap();
+        assert_eq!(result.response_id.as_deref(), Some("resp-1"));
+
+        // Advisory hints (`service_tier`, `cache_retention`) and `model_role` metadata may be
+        // safely ignored by the default implementation.
+        let hints_only = ModelRequestOptions::new()
+            .with_service_tier(ServiceTier::Fast)
+            .with_cache_retention(CacheRetention::Ephemeral)
+            .with_model_role(oms_contracts::ModelRole::Smol);
+        let (tx_hints, _rx_hints) = mpsc::channel(4);
+        let hints_result = provider
+            .stream_turn_with_options(plan.clone().with_options(hints_only), tx_hints)
+            .await
+            .unwrap();
+        assert_eq!(hints_result.response_id.as_deref(), Some("resp-1"));
+
+        // Unsupported sampling parameters must fail closed and name the rejected field(s).
+        let with_sampling = ModelRequestOptions::new()
+            .with_sampling(
+                SamplingParams::new()
+                    .with_temperature(0.5)
+                    .unwrap()
+                    .with_max_output_tokens(256)
+                    .unwrap(),
+            )
+            .unwrap();
+        let envelope = plan.with_options(with_sampling);
+        let (tx2, _rx2) = mpsc::channel(4);
+        let err = provider
+            .stream_turn_with_options(envelope, tx2)
+            .await
+            .unwrap_err();
+        match err {
+            SdkError::InvalidArgument(msg) => {
+                assert!(msg.contains("sampling.temperature"), "got: {msg}");
+                assert!(msg.contains("sampling.max_output_tokens"), "got: {msg}");
+            }
+            other => panic!("expected InvalidArgument naming sampling fields, got {other:?}"),
+        }
+    }
 }
