@@ -10,6 +10,7 @@ pub mod contribution_resolver;
 pub mod error;
 pub mod fencing_epochs;
 pub mod fs_grant;
+pub mod hashline;
 pub mod rpc_tool;
 pub mod stdio_server;
 pub mod terminal_text;

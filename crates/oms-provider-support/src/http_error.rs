@@ -51,6 +51,7 @@ impl ErrorScrub {
 pub struct JsonErrorFormat {
     code_field: ErrorCodeField,
     accepts_text: bool,
+    metadata_error_type: bool,
     scrub: ErrorScrub,
 }
 
@@ -60,6 +61,7 @@ impl JsonErrorFormat {
         Self {
             code_field,
             accepts_text: false,
+            metadata_error_type: false,
             scrub: ErrorScrub::SHARED,
         }
     }
@@ -67,6 +69,13 @@ impl JsonErrorFormat {
     /// Also accept a plain string as `error`. It becomes the message.
     pub const fn with_text_errors(mut self) -> Self {
         self.accepts_text = true;
+        self
+    }
+
+    /// Prefer a non-empty `error.metadata.error_type` string (used by typed gateway errors such as
+    /// `OpenRouter`'s `context_length_exceeded`) before falling back to [`ErrorCodeField`].
+    pub const fn with_metadata_error_type(mut self) -> Self {
+        self.metadata_error_type = true;
         self
     }
 
@@ -127,6 +136,17 @@ impl JsonErrorFormat {
     }
 
     fn read_code(&self, error: &Value) -> Option<String> {
+        if self.metadata_error_type {
+            if let Some(meta_type) = error
+                .get("metadata")
+                .and_then(|meta| meta.get("error_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return Some((self.scrub.label)(meta_type));
+            }
+        }
         let text = |field: &str| {
             error
                 .get(field)
@@ -249,5 +269,52 @@ mod tests {
         assert!(parse_error_json(body.as_bytes()).is_some());
         body.push_str(&" ".repeat(MAX_JSON_ERROR_BYTES));
         assert!(parse_error_json(body.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn metadata_error_type_overrides_numeric_code_and_falls_back_when_absent_or_blank() {
+        let format = JsonErrorFormat::new(ErrorCodeField::CodeOrNumber)
+            .with_metadata_error_type()
+            .with_text_errors();
+
+        assert_eq!(
+            http_error(
+                format,
+                &json!({
+                    "error": {
+                        "code": 400,
+                        "message": "Prompt exceeds model context window",
+                        "metadata": { "error_type": "context_length_exceeded" }
+                    }
+                })
+            ),
+            (
+                Some("context_length_exceeded".to_owned()),
+                "Prompt exceeds model context window".to_owned(),
+            )
+        );
+        assert_eq!(
+            format.read_error(
+                Some(&json!({
+                    "code": 400,
+                    "message": "m",
+                    "metadata": { "error_type": "sk-secret123" }
+                })),
+                "default"
+            ),
+            (Some("[REDACTED]".to_owned()), "m".to_owned())
+        );
+        for fallback_error in [
+            json!({"code": 429, "message": "rate limited", "metadata": {"error_type": "   "}}),
+            json!({"code": 402, "message": "quota", "metadata": {}}),
+            json!({"code": 503, "message": "unavailable"}),
+        ] {
+            let expected_code = fallback_error["code"].to_string();
+            let expected_msg = fallback_error["message"].as_str().unwrap().to_owned();
+            assert_eq!(
+                format.read_error(Some(&fallback_error), "default"),
+                (Some(expected_code), expected_msg)
+            );
+        }
     }
 }
