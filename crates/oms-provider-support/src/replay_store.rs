@@ -5,7 +5,9 @@ use std::{
     sync::{PoisonError, RwLock, RwLockReadGuard},
 };
 
-use oms_contracts::{BlobDigestMismatch, BlobRef, ContentDigest, ContractError};
+use oms_contracts::{
+    BlobDigestMismatch, BlobRef, BlobVerificationError, ContentDigest, ContractError,
+};
 use thiserror::Error;
 
 /// Content-addressed blob store used to persist and resolve immutable
@@ -92,8 +94,10 @@ pub fn store_verified_payload(
     Ok(blob_ref)
 }
 
-/// Load raw payload bytes from `store` and verify SHA-256 integrity whenever `blob_ref`
-/// carries a `blob:sha256:<hex>` content digest.
+/// Load raw payload bytes from `store` and verify SHA-256 integrity against `blob_ref`.
+///
+/// Fails closed (`CS-34`) when `blob_ref` is not `blob:sha256:<hex>` content-addressed or when
+/// the stored bytes do not match the digest in `blob_ref`.
 pub fn load_verified_payload(
     store: &dyn ReplayPayloadStore,
     blob_ref: &BlobRef,
@@ -101,7 +105,16 @@ pub fn load_verified_payload(
     let Some(bytes) = store.load_bytes(blob_ref) else {
         return Ok(None);
     };
-    blob_ref.verify_sha256_bytes(&bytes)?;
+    blob_ref
+        .verify_sha256_bytes(&bytes)
+        .map_err(|err| match err {
+            BlobVerificationError::Mismatch(mismatch) => ReplayDigestMismatch::from(mismatch),
+            BlobVerificationError::NotContentAddressed { blob_ref } => ReplayDigestMismatch {
+                blob_ref,
+                expected: "blob:sha256:<64-hex>".to_owned(),
+                actual: ContentDigest::sha256_of(&bytes).as_hex().to_owned(),
+            },
+        })?;
     Ok(Some(bytes))
 }
 
@@ -135,5 +148,9 @@ mod tests {
         let malformed = BlobRef::new("blob:sha256:not-hex").unwrap();
         store.store_bytes(malformed.clone(), b"payload".to_vec());
         assert!(load_verified_payload(&store, &malformed).is_err());
+
+        let non_sha256 = BlobRef::new("blob:sha512:00").unwrap();
+        store.store_bytes(non_sha256.clone(), b"payload".to_vec());
+        assert!(load_verified_payload(&store, &non_sha256).is_err());
     }
 }

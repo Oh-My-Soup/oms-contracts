@@ -1,5 +1,5 @@
 //! Model request options, logical model roles, sampling parameters, and compaction modes
-//! (RFC-0001 §4.4 Slot 1, Wave 0 additive contracts).
+//! (RFC-0001 §4.4 Slot 1).
 //!
 //! All types in this module are strictly additive and WIT-compatible: bounded lists,
 //! explicit tagged enums, finite validated numeric parameters, and fail-closed

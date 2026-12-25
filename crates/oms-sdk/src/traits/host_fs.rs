@@ -177,6 +177,9 @@ pub struct HostFsGlobEntry {
 pub struct HostFsGlobResponse {
     pub entries: Vec<HostFsGlobEntry>,
     pub truncated: bool,
+    /// Number of directories or entries skipped due to errors (e.g. unreadable paths).
+    #[serde(default)]
+    pub skipped_entries: u64,
 }
 
 /// Brokered bounded content search (`grep`) request routed through [`crate::HostCapProxy`].
@@ -232,6 +235,9 @@ pub struct HostFsGrepResponse {
     /// Number of regular files scanned before completing or truncating.
     #[serde(default)]
     pub files_scanned: u64,
+    /// Number of unreadable files or directories skipped during the search.
+    #[serde(default)]
+    pub skipped_entries: u64,
 }
 
 #[cfg(test)]
@@ -258,6 +264,7 @@ mod tests {
                 byte_size: 128,
             }],
             truncated: false,
+            skipped_entries: 1,
         };
         let glob_roundtrip: HostFsGlobResponse =
             serde_json::from_str(&serde_json::to_string(&glob).unwrap()).unwrap();
@@ -272,6 +279,7 @@ mod tests {
             }],
             truncated: true,
             files_scanned: 3,
+            skipped_entries: 2,
         };
         let grep_roundtrip: HostFsGrepResponse =
             serde_json::from_str(&serde_json::to_string(&grep).unwrap()).unwrap();

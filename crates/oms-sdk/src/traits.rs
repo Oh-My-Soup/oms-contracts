@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, BlobRef, BranchId, CanonicalMessage, CapabilitySpec,
     ConflictFootprint, ContentDigest, ExecutionContextScope, HttpBrokerRequest, HttpBrokerResponse,
-    JournalEntry, LogicalCallId, MiddlewareProposal, ModelRequestOptions, ModuleIdentity,
-    ProjectionConstraints, PromptContribution, ProviderEvent, ProviderRequestPlan,
+    JournalEntry, LogicalCallId, MiddlewareProposal, ModuleIdentity, ProjectionConstraints,
+    PromptContribution, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
     ProviderTurnResult, RetentionRecord, SessionHeader, SessionId, StorageFence, ToolDescriptor,
     ToolInvocation, ToolOutput, ToolProgressUpdate, TrajectoryEvent,
 };
@@ -275,19 +275,27 @@ pub trait Provider: Send + Sync {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError>;
 
-    /// Execute a streaming provider turn over a frozen [`ProviderRequestPlan`] with
-    /// additive [`ModelRequestOptions`] (service tier, cache retention, sampling controls).
+    /// Execute a streaming provider turn over a frozen [`ProviderRequestEnvelope`] pairing a
+    /// [`ProviderRequestPlan`] with additive [`oms_contracts::ModelRequestOptions`].
     ///
-    /// Default implementation validates `options` fail-closed and delegates to
-    /// [`Self::stream_turn`] so existing providers remain 100% backwards-compatible.
+    /// Taking [`ProviderRequestEnvelope`] ensures the runtime can bind both the plan and request
+    /// options into the sealed `plan_digest` and durable journal entry before dispatch. The
+    /// default implementation validates the envelope fail-closed, rejects non-default options so
+    /// unsupported controls are never silently dropped (`CS-34`), and delegates default-option
+    /// envelopes to [`Self::stream_turn`].
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
-        options.validate()?;
-        self.stream_turn(plan, event_tx).await
+        envelope.validate()?;
+        if !envelope.options.is_default() {
+            return Err(SdkError::InvalidArgument(format!(
+                "provider `{}` does not support non-default request options",
+                self.provider_id()
+            )));
+        }
+        self.stream_turn(envelope.plan, event_tx).await
     }
 }
 
@@ -605,9 +613,9 @@ pub trait TrustedApprovalChannel: Send + Sync {
 #[cfg(test)]
 mod tests {
     use oms_contracts::{
-        AttemptId, AuthorizationDomain, CacheRetention, CapabilityEpoch, LeaseEpoch, PolicyEpoch,
-        ProviderFinishReason, RelativeResourcePath, ResourceHandleId, RunId, SamplingParams,
-        ServiceTier, TokenUsage, TurnId,
+        AttemptId, AuthorizationDomain, CacheRetention, CapabilityEpoch, LeaseEpoch,
+        ModelRequestOptions, PolicyEpoch, ProviderFinishReason, RelativeResourcePath,
+        ResourceHandleId, RunId, SamplingParams, ServiceTier, TokenUsage, TurnId,
     };
 
     use super::*;
@@ -730,7 +738,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_stream_turn_with_options_delegates_to_stream_turn() {
+    async fn provider_stream_turn_with_options_delegates_default_and_rejects_unsupported_options() {
         let provider = StubProvider;
         let plan = ProviderRequestPlan {
             session_id: SessionId::initial(),
@@ -750,16 +758,25 @@ mod tests {
             authorization_domain: AuthorizationDomain::new("domain").unwrap(),
             plan_digest: ContentDigest::sha256_of(b"plan"),
         };
-        let options = ModelRequestOptions::new()
+        let default_envelope = plan.clone().with_options(ModelRequestOptions::new());
+        let (tx, _rx) = mpsc::channel(4);
+        let result = provider
+            .stream_turn_with_options(default_envelope, tx)
+            .await
+            .unwrap();
+        assert_eq!(result.response_id.as_deref(), Some("resp-1"));
+
+        let non_default = ModelRequestOptions::new()
             .with_service_tier(ServiceTier::Fast)
             .with_cache_retention(CacheRetention::Ephemeral)
             .with_sampling(SamplingParams::new().with_temperature(0.5).unwrap())
             .unwrap();
-        let (tx, _rx) = mpsc::channel(4);
-        let result = provider
-            .stream_turn_with_options(plan, options, tx)
+        let envelope = plan.with_options(non_default);
+        let (tx2, _rx2) = mpsc::channel(4);
+        let err = provider
+            .stream_turn_with_options(envelope, tx2)
             .await
-            .unwrap();
-        assert_eq!(result.response_id.as_deref(), Some("resp-1"));
+            .unwrap_err();
+        assert!(matches!(err, SdkError::InvalidArgument(_)));
     }
 }
