@@ -165,8 +165,7 @@ impl Default for ThinkingLoopConfig {
 }
 
 impl ThinkingLoopConfig {
-    /// Calibrated production defaults matching real-world reasoning corpora with zero false
-    /// positives on normal long reasoning.
+    /// Calibrated production defaults for streaming thinking-loop detection.
     pub const fn new() -> Self {
         Self {
             semantic_heuristics: true,

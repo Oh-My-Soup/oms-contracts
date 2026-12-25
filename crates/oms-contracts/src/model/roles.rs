@@ -266,68 +266,12 @@ pub enum CompactionMode {
     LocalHandoff,
     /// Surgical transcript shake trimming non-protected spans under provider constraints.
     Shake,
-}
-
-impl CompactionMode {
-    /// Canonical snake-case wire representation.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Soft => "soft",
-            Self::Handoff => "handoff",
-            Self::LocalHandoff => "local_handoff",
-            Self::Shake => "shake",
-        }
-    }
-}
-
-impl fmt::Display for CompactionMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for CompactionMode {
-    type Err = ContractError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            "soft" => Ok(Self::Soft),
-            "handoff" => Ok(Self::Handoff),
-            "local_handoff" => Ok(Self::LocalHandoff),
-            "shake" => Ok(Self::Shake),
-            _ => Err(ContractError::InvalidParameter {
-                field: "compaction_mode",
-                reason: format!("unknown compaction mode `{raw}`"),
-            }),
-        }
-    }
-}
-
-/// Extended context compaction strategy adding provider-native remote compaction alongside
-/// all local [`CompactionMode`] strategies.
-///
-/// Purely additive relative to [`CompactionMode`] so existing exhaustive matches on
-/// [`CompactionMode`] remain 100% source- and wire-compatible.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionStrategy {
-    /// Summarize older history while preserving recent exchanges in place.
-    #[default]
-    Soft,
-    /// Model-assisted handoff generating a focused brief for a fresh continuation context.
-    Handoff,
-    /// Deterministic local handoff without invoking a remote summarization model.
-    LocalHandoff,
-    /// Surgical transcript shake trimming non-protected spans under provider constraints.
-    Shake,
     /// Delegate compaction to a provider-native remote compaction endpoint.
     Remote,
 }
 
-impl CompactionStrategy {
-    /// All [`CompactionStrategy`] variants in canonical order.
+impl CompactionMode {
+    /// All [`CompactionMode`] variants in canonical order.
     pub const ALL: &[Self] = &[
         Self::Soft,
         Self::Handoff,
@@ -347,19 +291,19 @@ impl CompactionStrategy {
         }
     }
 
-    /// Returns `true` when this strategy delegates compaction remotely to the provider.
+    /// Returns `true` when this mode delegates compaction remotely to the provider.
     pub const fn is_remote(self) -> bool {
         matches!(self, Self::Remote)
     }
 }
 
-impl fmt::Display for CompactionStrategy {
+impl fmt::Display for CompactionMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl FromStr for CompactionStrategy {
+impl FromStr for CompactionMode {
     type Err = ContractError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
@@ -370,37 +314,8 @@ impl FromStr for CompactionStrategy {
             "shake" => Ok(Self::Shake),
             "remote" => Ok(Self::Remote),
             _ => Err(ContractError::InvalidParameter {
-                field: "compaction_strategy",
-                reason: format!("unknown compaction strategy `{raw}`"),
-            }),
-        }
-    }
-}
-
-impl From<CompactionMode> for CompactionStrategy {
-    fn from(mode: CompactionMode) -> Self {
-        match mode {
-            CompactionMode::Soft => Self::Soft,
-            CompactionMode::Handoff => Self::Handoff,
-            CompactionMode::LocalHandoff => Self::LocalHandoff,
-            CompactionMode::Shake => Self::Shake,
-        }
-    }
-}
-
-impl TryFrom<CompactionStrategy> for CompactionMode {
-    type Error = ContractError;
-
-    fn try_from(strategy: CompactionStrategy) -> Result<Self, Self::Error> {
-        match strategy {
-            CompactionStrategy::Soft => Ok(Self::Soft),
-            CompactionStrategy::Handoff => Ok(Self::Handoff),
-            CompactionStrategy::LocalHandoff => Ok(Self::LocalHandoff),
-            CompactionStrategy::Shake => Ok(Self::Shake),
-            CompactionStrategy::Remote => Err(ContractError::InvalidParameter {
                 field: "compaction_mode",
-                reason: "`remote` compaction strategy has no local CompactionMode equivalent"
-                    .to_owned(),
+                reason: format!("unknown compaction mode `{raw}`"),
             }),
         }
     }
@@ -457,55 +372,23 @@ mod tests {
 
     #[test]
     fn compaction_mode_roundtrips_all_variants() {
-        for (mode, wire) in [
-            (CompactionMode::Soft, "soft"),
-            (CompactionMode::Handoff, "handoff"),
-            (CompactionMode::LocalHandoff, "local_handoff"),
-            (CompactionMode::Shake, "shake"),
+        assert_eq!(CompactionMode::ALL.len(), 5);
+        for (mode, wire, remote) in [
+            (CompactionMode::Soft, "soft", false),
+            (CompactionMode::Handoff, "handoff", false),
+            (CompactionMode::LocalHandoff, "local_handoff", false),
+            (CompactionMode::Shake, "shake", false),
+            (CompactionMode::Remote, "remote", true),
         ] {
             assert_eq!(mode.as_str(), wire);
             assert_eq!(mode.to_string(), wire);
+            assert_eq!(mode.is_remote(), remote);
             assert_eq!(CompactionMode::from_str(wire), Ok(mode));
             let json = serde_json::to_string(&mode).unwrap();
             assert_eq!(json, format!("\"{wire}\""));
             assert_eq!(serde_json::from_str::<CompactionMode>(&json).unwrap(), mode);
         }
         assert!(CompactionMode::from_str("hard").is_err());
-    }
-
-    #[test]
-    fn compaction_strategy_roundtrips_and_converts_with_compaction_mode() {
-        assert_eq!(CompactionStrategy::ALL.len(), 5);
-        for (strategy, wire, remote) in [
-            (CompactionStrategy::Soft, "soft", false),
-            (CompactionStrategy::Handoff, "handoff", false),
-            (CompactionStrategy::LocalHandoff, "local_handoff", false),
-            (CompactionStrategy::Shake, "shake", false),
-            (CompactionStrategy::Remote, "remote", true),
-        ] {
-            assert_eq!(strategy.as_str(), wire);
-            assert_eq!(strategy.to_string(), wire);
-            assert_eq!(strategy.is_remote(), remote);
-            assert_eq!(CompactionStrategy::from_str(wire), Ok(strategy));
-            let json = serde_json::to_string(&strategy).unwrap();
-            assert_eq!(json, format!("\"{wire}\""));
-            assert_eq!(
-                serde_json::from_str::<CompactionStrategy>(&json).unwrap(),
-                strategy
-            );
-        }
-        assert!(CompactionStrategy::from_str("unknown").is_err());
-
-        for mode in [
-            CompactionMode::Soft,
-            CompactionMode::Handoff,
-            CompactionMode::LocalHandoff,
-            CompactionMode::Shake,
-        ] {
-            let strategy = CompactionStrategy::from(mode);
-            assert_eq!(CompactionMode::try_from(strategy), Ok(mode));
-        }
-        assert!(CompactionMode::try_from(CompactionStrategy::Remote).is_err());
     }
 
     #[test]

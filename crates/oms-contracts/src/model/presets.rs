@@ -105,7 +105,12 @@ impl FromStr for ThinkingEffort {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
-#[serde(tag = "policy", content = "effort", rename_all = "snake_case")]
+#[serde(
+    tag = "policy",
+    content = "effort",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum EffortPolicy {
     /// Automatically choose reasoning effort from model defaults and task shape.
     #[default]
@@ -502,5 +507,25 @@ mod tests {
             toml_err.to_string().contains("unknown field"),
             "expected unknown-field TOML error, got: {toml_err}"
         );
+
+        let typo_effort_json = r#"{
+            "name": "fast",
+            "model": "gpt-5.4",
+            "effort": { "policy": "auto", "efort": "max" }
+        }"#;
+        let effort_err = serde_json::from_str::<ModelPreset>(typo_effort_json).unwrap_err();
+        assert!(
+            effort_err.to_string().contains("efort"),
+            "expected error naming unknown field in nested EffortPolicy, got: {effort_err}"
+        );
+
+        let typo_effort_toml = concat!(
+            "name = \"fast\"\n",
+            "model = \"gpt-5.4\"\n",
+            "[effort]\n",
+            "policy = \"auto\"\n",
+            "efort = \"max\"\n",
+        );
+        assert!(toml::from_str::<ModelPreset>(typo_effort_toml).is_err());
     }
 }

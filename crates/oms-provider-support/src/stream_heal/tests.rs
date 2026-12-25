@@ -1,3 +1,5 @@
+//! Unit tests for streaming thinking/Harmony/DSML markup healing and standalone strippers.
+
 use std::sync::{Arc, Mutex};
 
 use super::*;
@@ -916,5 +918,71 @@ fn dsml_stripper_strips_leaks_after_midline_tildes_and_unclosed_midline_backtick
             Some(expected),
             "input {input:?}"
         );
+    }
+}
+
+#[test]
+fn harmony_recipient_after_role_and_leaked_tool_results_strip_identically_per_byte() {
+    let tool_call = "<|start|>assistant to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>{\"location\":\"SF\"}<|call|>Done.";
+    let whole_call = heal_stream_text(tool_call);
+    assert_eq!(whole_call.thinking_delta, "");
+    assert_eq!(whole_call.text_delta, "Done.");
+    for step in [1, 2, 5, 11] {
+        assert_eq!(
+            heal_by_raw_bytes(tool_call, step),
+            whole_call,
+            "call byte step {step}"
+        );
+        assert_eq!(
+            heal_by_chars(tool_call, step),
+            whole_call,
+            "call char step {step}"
+        );
+    }
+
+    let tool_result = "<|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>{\"sunny\":true}<|end|>Done.";
+    let whole_result = heal_stream_text(tool_result);
+    assert_eq!(whole_result.thinking_delta, "");
+    assert_eq!(whole_result.text_delta, "Done.");
+    for step in [1, 2, 5, 11] {
+        assert_eq!(
+            heal_by_raw_bytes(tool_result, step),
+            whole_result,
+            "result byte step {step}"
+        );
+        assert_eq!(
+            heal_by_chars(tool_result, step),
+            whole_result,
+            "result char step {step}"
+        );
+    }
+}
+
+#[test]
+fn unclosed_dsml_envelope_terminates_at_blank_line_and_preserves_following_prose() {
+    let input = "The parser sees <｜DSML｜tool_calls> first.\n\nThen it reads the calls.\n\nFinal answer: 42.";
+    let expected = "The parser sees \n\nThen it reads the calls.\n\nFinal answer: 42.";
+    let whole = heal_stream_text(input);
+    assert_eq!(whole.thinking_delta, "");
+    assert_eq!(whole.text_delta, expected);
+    assert_eq!(strip_dsml_tool_markup(input).as_deref(), Some(expected));
+
+    for step in [1, 2, 3, 7] {
+        assert_eq!(heal_by_raw_bytes(input, step), whole, "byte step {step}");
+        assert_eq!(heal_by_chars(input, step), whole, "char step {step}");
+    }
+}
+
+#[test]
+fn escaped_angle_bracket_preserves_literal_thinking_tag_in_visible_text() {
+    let input = "Write \\<think> to open the block. The rest of the answer.";
+    let whole = heal_stream_text(input);
+    assert_eq!(whole.thinking_delta, "");
+    assert_eq!(whole.text_delta, input);
+    assert_eq!(whole.stripped_tokens, 0);
+
+    for step in [1, 2, 5] {
+        assert_eq!(heal_by_raw_bytes(input, step), whole, "byte step {step}");
+        assert_eq!(heal_by_chars(input, step), whole, "char step {step}");
     }
 }

@@ -1,3 +1,5 @@
+//! Unit tests for streaming exact-cycle, near-duplicate, and progress-lexicon loop detection.
+
 use std::fmt::Write;
 
 use super::*;
@@ -579,4 +581,121 @@ fn config_clamps_extreme_values_to_compile_time_hard_caps() {
     assert_eq!(clamped.segment_window, HARD_MAX_SEGMENT_WINDOW);
     assert_eq!(clamped.lex_novelty_window, HARD_MAX_LEX_NOVELTY_WINDOW);
     assert_eq!(clamped.segment_max_bytes, HARD_MAX_SEGMENT_BYTES);
+}
+
+#[test]
+fn progressing_numeric_proof_loop_trace_and_file_audit_do_not_false_positive() {
+    // 1. Numeric proof checking n = 0..=11 where prose template is identical except numbers.
+    let prime_checks = (0..12)
+        .map(|n| {
+            let val = n * n + n + 41;
+            format!(
+                "For n = {n}, n^2 + n + 41 = {val}, which is prime, so the claim holds here and I can move on to the next value."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut detector = ThinkingLoopDetector::with_defaults();
+    assert_eq!(
+        feed_in_char_steps(&mut detector, &prime_checks, 23),
+        None,
+        "progressing numeric proof must not trip NearDuplicateParagraph"
+    );
+
+    // 2. Step-by-step execution trace of a loop with distinct iteration state values.
+    let loop_trace = (0..12)
+        .map(|step| {
+            let total = (step + 1) * (step + 2) / 2;
+            format!(
+                "After iteration {step}, the accumulator holds {total} and the loop invariant still holds so we advance to the next step."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    detector.reset();
+    assert_eq!(
+        feed_in_char_steps(&mut detector, &loop_trace, 19),
+        None,
+        "step-by-step loop trace must not trip NearDuplicateParagraph"
+    );
+
+    // 3. Per-file audit naming a different file in each paragraph with identical summary text.
+    let files = [
+        "auth.rs",
+        "broker.rs",
+        "config.rs",
+        "daemon.rs",
+        "engine.rs",
+        "grants.rs",
+        "memory.rs",
+        "policy.rs",
+        "router.rs",
+        "schema.rs",
+        "server.rs",
+        "worker.rs",
+    ];
+    let file_audit = files
+        .iter()
+        .map(|file| {
+            format!(
+                "Audited src/{file} and confirmed every error path fails closed without leaking secrets or holding locks across awaits."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    detector.reset();
+    assert_eq!(
+        feed_in_char_steps(&mut detector, &file_audit, 29),
+        None,
+        "distinct-file audit must not trip NearDuplicateParagraph"
+    );
+}
+
+#[test]
+fn repeated_single_token_with_separator_uses_long_threshold_for_hex_and_none_lists() {
+    // 1. 64-byte zeroed key buffer (`0x00, ` * 64 = 384 bytes < 1,024).
+    let zero_buf = format!(
+        "The key buffer is initialised as [{}] and is filled by the KDF afterwards.",
+        vec!["0x00"; 64].join(", ")
+    );
+    let mut detector = ThinkingLoopDetector::with_defaults();
+    assert_eq!(
+        feed_in_char_steps(&mut detector, &zero_buf, 17),
+        None,
+        "64-byte 0x00 array must not trip ExactCycle"
+    );
+
+    // 2. 96 bytes of `ff` padding from a hex dump (`ff ` * 96 = 288 bytes < 1,024).
+    let hex_padding = format!(
+        "The trailing sector contains {}followed by the footer checksum.",
+        "ff ".repeat(96)
+    );
+    detector.reset();
+    assert_eq!(
+        feed_in_char_steps(&mut detector, &hex_padding, 13),
+        None,
+        "96 bytes of ff hex padding must not trip ExactCycle"
+    );
+
+    // 3. List of 64 `None` values (`None, ` * 64 = 384 bytes < 1,024).
+    let none_list = format!(
+        "Initial slot table: [{}] ready for population.",
+        vec!["None"; 64].join(", ")
+    );
+    detector.reset();
+    assert_eq!(
+        feed_in_char_steps(&mut detector, &none_list, 11),
+        None,
+        "64-element None list must not trip ExactCycle"
+    );
+
+    // True runaway >= 1,024 repeated bytes still triggers ExactCycle.
+    let runaway_none = format!("Table: [{}]", vec!["None"; 220].join(", "));
+    detector.reset();
+    let hit = feed_in_char_steps(&mut detector, &runaway_none, 29).unwrap();
+    assert_eq!(
+        detector.detection_kind(),
+        Some(ThinkingLoopKind::ExactCycle)
+    );
+    assert!(hit.repeat_count >= 4);
 }

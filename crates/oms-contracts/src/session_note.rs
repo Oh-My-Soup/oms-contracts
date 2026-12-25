@@ -13,7 +13,7 @@ use crate::{error::ContractError, ids::SessionNoteId, wit::MAX_SESSION_NOTE_BODY
 /// - `id`: valid bounded [`SessionNoteId`]
 /// - `body`: non-blank UTF-8 text of at most [`MAX_SESSION_NOTE_BODY_BYTES`] bytes without NUL
 ///   bytes
-/// - `created_at_ms`: Unix epoch timestamp in milliseconds
+/// - `created_at_unix_ms`: Unix epoch timestamp in milliseconds
 /// - `pinned`: whether this note stays pinned across compaction/pruning sweeps
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionNote {
@@ -22,17 +22,18 @@ pub struct SessionNote {
     /// Human- or agent-authored note body text.
     pub body: String,
     /// Creation timestamp in Unix epoch milliseconds.
-    pub created_at_ms: u64,
+    pub created_at_unix_ms: u64,
     /// Whether the note is pinned for priority retention across compaction.
     #[serde(default)]
     pub pinned: bool,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawSessionNote {
     id: SessionNoteId,
     body: String,
-    created_at_ms: u64,
+    created_at_unix_ms: u64,
     #[serde(default)]
     pinned: bool,
 }
@@ -42,13 +43,13 @@ impl SessionNote {
     pub fn new(
         id: SessionNoteId,
         body: impl Into<String>,
-        created_at_ms: u64,
+        created_at_unix_ms: u64,
         pinned: bool,
     ) -> Result<Self, ContractError> {
         let note = Self {
             id,
             body: body.into(),
-            created_at_ms,
+            created_at_unix_ms,
             pinned,
         };
         note.validate()?;
@@ -77,7 +78,7 @@ impl<'de> Deserialize<'de> for SessionNote {
         Ok(Self {
             id: raw.id,
             body: raw.body,
-            created_at_ms: raw.created_at_ms,
+            created_at_unix_ms: raw.created_at_unix_ms,
             pinned: raw.pinned,
         })
     }
@@ -123,7 +124,7 @@ mod tests {
         .unwrap();
         assert_eq!(note.id, note_id);
         assert_eq!(note.body, "Verify migrations before release.");
-        assert_eq!(note.created_at_ms, 1_735_000_000_000);
+        assert_eq!(note.created_at_unix_ms, 1_735_000_000_000);
         assert!(note.pinned);
         assert_eq!(note.validate(), Ok(()));
 
@@ -134,11 +135,12 @@ mod tests {
         let decoded: SessionNote = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, note);
 
-        let without_pinned = r#"{"id":"note-1","body":"Keep this context","created_at_ms":42}"#;
+        let without_pinned =
+            r#"{"id":"note-1","body":"Keep this context","created_at_unix_ms":42}"#;
         let defaulted: SessionNote = serde_json::from_str(without_pinned).unwrap();
         assert!(!defaulted.pinned);
         assert_eq!(defaulted.id.as_str(), "note-1");
-        assert_eq!(defaulted.created_at_ms, 42);
+        assert_eq!(defaulted.created_at_unix_ms, 42);
     }
 
     #[test]
@@ -173,9 +175,11 @@ mod tests {
         ));
 
         for invalid_json in [
-            r#"{"id":"","body":"hello","created_at_ms":1}"#,
-            r#"{"id":"ok","body":"   ","created_at_ms":1}"#,
-            r#"{"id":"ok","body":"bad\u0000text","created_at_ms":1}"#,
+            r#"{"id":"","body":"hello","created_at_unix_ms":1}"#,
+            r#"{"id":"ok","body":"   ","created_at_unix_ms":1}"#,
+            r#"{"id":"ok","body":"bad\u0000text","created_at_unix_ms":1}"#,
+            r#"{"id":"ok","body":"hello","created_at_unix_ms":1,"pined":true}"#,
+            r#"{"id":"ok","body":"hello","created_at_ms":1}"#,
         ] {
             assert!(
                 serde_json::from_str::<SessionNote>(invalid_json).is_err(),

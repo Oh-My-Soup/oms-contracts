@@ -161,24 +161,31 @@ impl ThinkingTagKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HarmonyHeaderPrefix {
-    ChannelOnly,
-    StartChannel,
-    StartAssistantChannel,
+enum HarmonyHeaderOrigin {
+    Start,
+    Channel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HealerState {
     VisibleProse,
-    VisibleInlineCode { ticks: usize, saw_newline_ws: bool },
-    VisibleFencedCode { tracker: VisibleFenceTracker },
+    VisibleInlineCode {
+        ticks: usize,
+        saw_newline_ws: bool,
+    },
+    VisibleFencedCode {
+        tracker: VisibleFenceTracker,
+    },
     InThinkingTag(ThinkingTagKind),
     InFencedThinking(FencedThinkingState),
-    HarmonyAfterStart,
-    HarmonyAfterAssistant,
-    HarmonyChannelHeader { prefix: HarmonyHeaderPrefix },
+    HarmonyHeader {
+        origin: HarmonyHeaderOrigin,
+    },
     HarmonyToolBody,
-    InDsmlEnvelope { close_kind: DsmlEnvelopeKind },
+    InDsmlEnvelope {
+        close_kind: DsmlEnvelopeKind,
+        saw_newline_ws: bool,
+    },
 }
 
 /// Pure-Rust bounded-holdback streaming state machine healing leaked reasoning blocks, Harmony

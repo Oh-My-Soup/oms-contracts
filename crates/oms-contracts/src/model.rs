@@ -17,7 +17,7 @@ use serde::{
 
 pub use self::{
     presets::{EffortPolicy, ModelPreset, ModelPresetName, ThinkingEffort},
-    roles::{CompactionMode, CompactionStrategy, ModelRole, ModelRoleSlug},
+    roles::{CompactionMode, ModelRole, ModelRoleSlug},
 };
 use crate::{
     error::ContractError,

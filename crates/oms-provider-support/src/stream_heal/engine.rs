@@ -1,7 +1,7 @@
 //! Core state-machine transitions and token scanners for [`StreamMarkupHealer`].
 
 use super::{
-    DsmlHealMode, HarmonyHeaderPrefix, HealerState, StreamHealChunk, StreamHealConfig,
+    DsmlHealMode, HarmonyHeaderOrigin, HealerState, StreamHealChunk, StreamHealConfig,
     StreamMarkupHealer, ThinkingTagKind,
     dsml::{
         DeepSeekTokenMatch, DsmlEnvelopeKind, DsmlTagKind, DsmlTagMatch,
@@ -13,7 +13,8 @@ use super::{
     },
     harmony::{
         HARMONY_CALL, HARMONY_CHANNEL, HARMONY_CONSTRAIN, HARMONY_END, HARMONY_MESSAGE,
-        HARMONY_RETURN, HARMONY_START, MAX_HARMONY_HEADER_BYTES, parse_harmony_channel_header,
+        HARMONY_RETURN, HARMONY_START, HarmonyChannel, MAX_HARMONY_HEADER_BYTES,
+        parse_harmony_header,
     },
 };
 
@@ -38,23 +39,66 @@ pub(super) const HARMONY_BODY_CLOSERS: &[&str] = &[
     HARMONY_CHANNEL,
 ];
 
-const FIXED_VISIBLE_TOKENS: &[&str] = &[
-    THINK_OPEN,
-    THINK_CLOSE,
-    THINKING_OPEN,
-    THINKING_CLOSE,
-    SCRATCHPAD_OPEN,
-    SCRATCHPAD_CLOSE,
-    GEMMA_THOUGHT_OPEN_LF,
-    GEMMA_THOUGHT_OPEN_CRLF,
-    GEMMA_THOUGHT_CLOSE,
-    HARMONY_START,
-    HARMONY_END,
-    HARMONY_CHANNEL,
-    HARMONY_MESSAGE,
-    HARMONY_CALL,
-    HARMONY_RETURN,
-    HARMONY_CONSTRAIN,
+const HARMONY_HEADER_ABORT_TOKENS: &[&str] =
+    &[HARMONY_START, HARMONY_END, HARMONY_CALL, HARMONY_RETURN];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixedVisibleToken {
+    ThinkingOpen(ThinkingTagKind),
+    StrayThinkingClose,
+    HarmonyHeader(HarmonyHeaderOrigin),
+    HarmonyStandalone,
+}
+
+impl FixedVisibleToken {
+    const fn is_enabled(self, config: StreamHealConfig) -> bool {
+        match self {
+            Self::ThinkingOpen(_) => config.heal_thinking_blocks,
+            Self::StrayThinkingClose => config.strip_stray_thinking_closers,
+            Self::HarmonyHeader(_) => config.strip_harmony_tokens || config.heal_thinking_blocks,
+            Self::HarmonyStandalone => config.strip_harmony_tokens,
+        }
+    }
+}
+
+const FIXED_VISIBLE_TOKENS: &[(&str, FixedVisibleToken)] = &[
+    (
+        THINK_OPEN,
+        FixedVisibleToken::ThinkingOpen(ThinkingTagKind::Think),
+    ),
+    (THINK_CLOSE, FixedVisibleToken::StrayThinkingClose),
+    (
+        THINKING_OPEN,
+        FixedVisibleToken::ThinkingOpen(ThinkingTagKind::Thinking),
+    ),
+    (THINKING_CLOSE, FixedVisibleToken::StrayThinkingClose),
+    (
+        SCRATCHPAD_OPEN,
+        FixedVisibleToken::ThinkingOpen(ThinkingTagKind::Scratchpad),
+    ),
+    (SCRATCHPAD_CLOSE, FixedVisibleToken::StrayThinkingClose),
+    (
+        GEMMA_THOUGHT_OPEN_CRLF,
+        FixedVisibleToken::ThinkingOpen(ThinkingTagKind::GemmaThought),
+    ),
+    (
+        GEMMA_THOUGHT_OPEN_LF,
+        FixedVisibleToken::ThinkingOpen(ThinkingTagKind::GemmaThought),
+    ),
+    (GEMMA_THOUGHT_CLOSE, FixedVisibleToken::StrayThinkingClose),
+    (
+        HARMONY_START,
+        FixedVisibleToken::HarmonyHeader(HarmonyHeaderOrigin::Start),
+    ),
+    (
+        HARMONY_CHANNEL,
+        FixedVisibleToken::HarmonyHeader(HarmonyHeaderOrigin::Channel),
+    ),
+    (HARMONY_END, FixedVisibleToken::HarmonyStandalone),
+    (HARMONY_MESSAGE, FixedVisibleToken::HarmonyStandalone),
+    (HARMONY_CALL, FixedVisibleToken::HarmonyStandalone),
+    (HARMONY_RETURN, FixedVisibleToken::HarmonyStandalone),
+    (HARMONY_CONSTRAIN, FixedVisibleToken::HarmonyStandalone),
 ];
 
 impl StreamMarkupHealer {
@@ -80,20 +124,10 @@ impl StreamMarkupHealer {
         self.line_indent = advance_line_indent(text, self.line_indent);
     }
 
-    fn emit_harmony_prefix(&mut self, prefix: HarmonyHeaderPrefix, out: &mut StreamHealChunk) {
-        match prefix {
-            HarmonyHeaderPrefix::ChannelOnly => {
-                self.emit_visible(HARMONY_CHANNEL, out);
-            }
-            HarmonyHeaderPrefix::StartChannel => {
-                self.emit_visible(HARMONY_START, out);
-                self.emit_visible(HARMONY_CHANNEL, out);
-            }
-            HarmonyHeaderPrefix::StartAssistantChannel => {
-                self.emit_visible(HARMONY_START, out);
-                self.emit_visible(HARMONY_ASSISTANT_ROLE, out);
-                self.emit_visible(HARMONY_CHANNEL, out);
-            }
+    fn emit_harmony_origin(&mut self, origin: HarmonyHeaderOrigin, out: &mut StreamHealChunk) {
+        match origin {
+            HarmonyHeaderOrigin::Start => self.emit_visible(HARMONY_START, out),
+            HarmonyHeaderOrigin::Channel => self.emit_visible(HARMONY_CHANNEL, out),
         }
     }
 
@@ -143,18 +177,8 @@ impl StreamMarkupHealer {
                         }
                     }
                 }
-                HealerState::HarmonyAfterStart => {
-                    if !self.step_harmony_after_start(final_eof, out) {
-                        break;
-                    }
-                }
-                HealerState::HarmonyAfterAssistant => {
-                    if !self.step_harmony_after_assistant(final_eof, out) {
-                        break;
-                    }
-                }
-                HealerState::HarmonyChannelHeader { prefix } => {
-                    if !self.step_harmony_channel_header(prefix, final_eof, out) {
+                HealerState::HarmonyHeader { origin } => {
+                    if !self.step_harmony_header(origin, final_eof, out) {
                         break;
                     }
                 }
@@ -163,8 +187,11 @@ impl StreamMarkupHealer {
                         break;
                     }
                 }
-                HealerState::InDsmlEnvelope { close_kind } => {
-                    if !self.step_dsml_envelope(close_kind, final_eof) {
+                HealerState::InDsmlEnvelope {
+                    close_kind,
+                    saw_newline_ws,
+                } => {
+                    if !self.step_dsml_envelope(close_kind, saw_newline_ws, final_eof, out) {
                         break;
                     }
                 }
@@ -275,46 +302,30 @@ impl StreamMarkupHealer {
     }
 
     fn handle_visible_angle(&mut self, final_eof: bool, out: &mut StreamHealChunk) -> bool {
-        if self.config.heal_thinking_blocks {
-            if let Some((tag_len, kind)) = match_thinking_opener(&self.buf) {
-                self.buf.drain(..tag_len);
-                self.state = HealerState::InThinkingTag(kind);
-                self.line_indent = Some(0);
-                self.escaped = false;
-                return true;
-            }
-        }
-
-        if self.config.strip_stray_thinking_closers {
-            if let Some(tag_len) = match_stray_thinking_closer(&self.buf) {
-                self.buf.drain(..tag_len);
-                self.record_stripped(out);
-                out.saw_stray_thinking_close = true;
-                self.line_indent = Some(0);
-                self.escaped = false;
-                return !self.buf.is_empty();
-            }
-        }
-
-        if self.config.strip_harmony_tokens || self.config.heal_thinking_blocks {
-            if self.buf.starts_with(HARMONY_START) {
-                self.buf.drain(..HARMONY_START.len());
-                self.state = HealerState::HarmonyAfterStart;
-                return true;
-            }
-            if self.buf.starts_with(HARMONY_CHANNEL) {
-                self.buf.drain(..HARMONY_CHANNEL.len());
-                self.state = HealerState::HarmonyChannelHeader {
-                    prefix: HarmonyHeaderPrefix::ChannelOnly,
-                };
-                return true;
-            }
-        }
-        if self.config.strip_harmony_tokens {
-            if let Some(token_len) = match_standalone_harmony_token(&self.buf) {
-                self.buf.drain(..token_len);
-                self.record_stripped(out);
-                return !self.buf.is_empty();
+        if let Some((token_len, kind)) = match_fixed_visible_token(&self.buf, self.config) {
+            self.buf.drain(..token_len);
+            match kind {
+                FixedVisibleToken::ThinkingOpen(tag_kind) => {
+                    self.state = HealerState::InThinkingTag(tag_kind);
+                    self.line_indent = Some(0);
+                    self.escaped = false;
+                    return true;
+                }
+                FixedVisibleToken::StrayThinkingClose => {
+                    self.record_stripped(out);
+                    out.saw_stray_thinking_close = true;
+                    self.line_indent = Some(0);
+                    self.escaped = false;
+                    return !self.buf.is_empty();
+                }
+                FixedVisibleToken::HarmonyHeader(origin) => {
+                    self.state = HealerState::HarmonyHeader { origin };
+                    return true;
+                }
+                FixedVisibleToken::HarmonyStandalone => {
+                    self.record_stripped(out);
+                    return !self.buf.is_empty();
+                }
             }
         }
 
@@ -328,6 +339,7 @@ impl StreamMarkupHealer {
                         if self.config.dsml_mode == DsmlHealMode::TagsAndEnvelopes {
                             self.state = HealerState::InDsmlEnvelope {
                                 close_kind: env_kind,
+                                saw_newline_ws: false,
                             };
                         }
                     }
@@ -365,11 +377,11 @@ impl StreamMarkupHealer {
         if candidate.is_empty() {
             return false;
         }
-        for &token in FIXED_VISIBLE_TOKENS {
+        for &(token, kind) in FIXED_VISIBLE_TOKENS {
             if candidate.len() >= token.len() || !token.starts_with(candidate) {
                 continue;
             }
-            if is_token_enabled(token, self.config) {
+            if kind.is_enabled(self.config) {
                 return true;
             }
         }
@@ -528,10 +540,12 @@ impl StreamMarkupHealer {
             self.escaped = false;
             self.state = if kind == ThinkingTagKind::HarmonyAnalysis {
                 if closer == HARMONY_START {
-                    HealerState::HarmonyAfterStart
+                    HealerState::HarmonyHeader {
+                        origin: HarmonyHeaderOrigin::Start,
+                    }
                 } else if closer == HARMONY_CHANNEL {
-                    HealerState::HarmonyChannelHeader {
-                        prefix: HarmonyHeaderPrefix::ChannelOnly,
+                    HealerState::HarmonyHeader {
+                        origin: HarmonyHeaderOrigin::Channel,
                     }
                 } else {
                     HealerState::VisibleProse
@@ -539,11 +553,7 @@ impl StreamMarkupHealer {
             } else {
                 HealerState::VisibleProse
             };
-            return !self.buf.is_empty()
-                || matches!(
-                    self.state,
-                    HealerState::HarmonyAfterStart | HealerState::HarmonyChannelHeader { .. }
-                );
+            return !self.buf.is_empty() || matches!(self.state, HealerState::HarmonyHeader { .. });
         }
 
         if final_eof {
@@ -563,94 +573,30 @@ impl StreamMarkupHealer {
         false
     }
 
-    fn step_harmony_after_start(&mut self, final_eof: bool, out: &mut StreamHealChunk) -> bool {
-        if self.buf.starts_with(HARMONY_ASSISTANT_ROLE) {
-            self.buf.drain(..HARMONY_ASSISTANT_ROLE.len());
-            self.state = HealerState::HarmonyAfterAssistant;
-            return true;
-        }
-        if self.buf.starts_with(HARMONY_CHANNEL) {
-            self.buf.drain(..HARMONY_CHANNEL.len());
-            self.state = HealerState::HarmonyChannelHeader {
-                prefix: HarmonyHeaderPrefix::StartChannel,
-            };
-            return true;
-        }
-        if self.config.strip_harmony_tokens && self.buf.starts_with(HARMONY_MESSAGE) {
-            self.buf.drain(..HARMONY_MESSAGE.len());
-            self.record_stripped(out);
-            self.state = HealerState::VisibleProse;
-            self.line_indent = Some(0);
-            self.escaped = false;
-            return !self.buf.is_empty();
-        }
-        if !final_eof
-            && (HARMONY_ASSISTANT_ROLE.starts_with(&self.buf)
-                || HARMONY_CHANNEL.starts_with(&self.buf)
-                || (self.config.strip_harmony_tokens && HARMONY_MESSAGE.starts_with(&self.buf)))
-        {
-            return false;
-        }
-
-        if self.config.strip_harmony_tokens {
-            self.record_stripped(out);
-        } else {
-            self.emit_visible(HARMONY_START, out);
-        }
-        self.state = HealerState::VisibleProse;
-        !self.buf.is_empty()
-    }
-
-    fn step_harmony_after_assistant(&mut self, final_eof: bool, out: &mut StreamHealChunk) -> bool {
-        if self.buf.starts_with(HARMONY_CHANNEL) {
-            self.buf.drain(..HARMONY_CHANNEL.len());
-            self.state = HealerState::HarmonyChannelHeader {
-                prefix: HarmonyHeaderPrefix::StartAssistantChannel,
-            };
-            return true;
-        }
-        if self.config.strip_harmony_tokens && self.buf.starts_with(HARMONY_MESSAGE) {
-            self.buf.drain(..HARMONY_MESSAGE.len());
-            self.record_stripped(out);
-            self.state = HealerState::VisibleProse;
-            self.line_indent = Some(0);
-            self.escaped = false;
-            return !self.buf.is_empty();
-        }
-        if !final_eof
-            && (HARMONY_CHANNEL.starts_with(&self.buf)
-                || (self.config.strip_harmony_tokens && HARMONY_MESSAGE.starts_with(&self.buf)))
-        {
-            return false;
-        }
-
-        if self.config.strip_harmony_tokens {
-            self.record_stripped(out);
-            self.line_indent = Some(0);
-            self.escaped = false;
-        } else {
-            self.emit_visible(HARMONY_START, out);
-            self.emit_visible(HARMONY_ASSISTANT_ROLE, out);
-        }
-        self.state = HealerState::VisibleProse;
-        !self.buf.is_empty()
-    }
-
-    fn step_harmony_channel_header(
+    fn step_harmony_header(
         &mut self,
-        prefix: HarmonyHeaderPrefix,
+        origin: HarmonyHeaderOrigin,
         final_eof: bool,
         out: &mut StreamHealChunk,
     ) -> bool {
+        let abort_pos = find_harmony_header_abort(&self.buf);
         if let Some(msg_pos) = self.buf.find(HARMONY_MESSAGE) {
-            if msg_pos <= MAX_HARMONY_HEADER_BYTES
-                && !self.buf.get(..msg_pos).unwrap_or_default().contains('\n')
+            if msg_pos <= MAX_HARMONY_HEADER_BYTES && abort_pos.is_none_or(|abort| msg_pos < abort)
             {
                 let raw_header = self.buf.get(..msg_pos).unwrap_or_default().to_owned();
-                let header = parse_harmony_channel_header(&raw_header);
+                let header =
+                    parse_harmony_header(&raw_header, origin == HarmonyHeaderOrigin::Channel);
                 let consumed = msg_pos.saturating_add(HARMONY_MESSAGE.len());
 
-                if header.channel == "analysis" && self.config.heal_thinking_blocks {
+                if header.is_tool_message() && self.config.strip_harmony_tokens {
+                    self.buf.drain(..consumed);
+                    self.record_stripped(out);
+                    self.line_indent = Some(0);
+                    self.escaped = false;
+                    self.state = HealerState::HarmonyToolBody;
+                } else if header.channel == Some(HarmonyChannel::Analysis)
+                    && self.config.heal_thinking_blocks
+                {
                     self.buf.drain(..consumed);
                     if self.config.strip_harmony_tokens {
                         self.record_stripped(out);
@@ -658,12 +604,6 @@ impl StreamMarkupHealer {
                     self.line_indent = Some(0);
                     self.escaped = false;
                     self.state = HealerState::InThinkingTag(ThinkingTagKind::HarmonyAnalysis);
-                } else if header.has_tool_recipient && self.config.strip_harmony_tokens {
-                    self.buf.drain(..consumed);
-                    self.record_stripped(out);
-                    self.line_indent = Some(0);
-                    self.escaped = false;
-                    self.state = HealerState::HarmonyToolBody;
                 } else if self.config.strip_harmony_tokens {
                     self.buf.drain(..consumed);
                     self.record_stripped(out);
@@ -671,7 +611,7 @@ impl StreamMarkupHealer {
                     self.escaped = false;
                     self.state = HealerState::VisibleProse;
                 } else {
-                    self.emit_harmony_prefix(prefix, out);
+                    self.emit_harmony_origin(origin, out);
                     self.state = HealerState::VisibleProse;
                 }
                 return !self.buf.is_empty();
@@ -679,27 +619,43 @@ impl StreamMarkupHealer {
         }
 
         if !final_eof
-            && !self.buf.contains('\n')
+            && abort_pos.is_none()
             && has_harmony_message_prefix_within_header_limit(&self.buf)
         {
             return false;
         }
 
-        let trimmed = self.buf.trim();
-        if final_eof
-            && self.config.strip_harmony_tokens
-            && matches!(trimmed, "" | "analysis" | "final" | "commentary")
-        {
-            self.buf.clear();
-            self.record_stripped(out);
-            self.state = HealerState::VisibleProse;
-            return false;
-        }
-
-        if self.config.strip_harmony_tokens {
-            self.record_stripped(out);
-        } else {
-            self.emit_harmony_prefix(prefix, out);
+        match origin {
+            HarmonyHeaderOrigin::Start => {
+                if self.config.strip_harmony_tokens {
+                    if self.buf.starts_with(HARMONY_ASSISTANT_ROLE) {
+                        self.buf.drain(..HARMONY_ASSISTANT_ROLE.len());
+                    }
+                    self.record_stripped(out);
+                    self.line_indent = Some(0);
+                    self.escaped = false;
+                } else {
+                    self.emit_harmony_origin(origin, out);
+                }
+            }
+            HarmonyHeaderOrigin::Channel => {
+                let trimmed = self.buf.trim();
+                if final_eof
+                    && self.config.strip_harmony_tokens
+                    && (trimmed.is_empty()
+                        || !matches!(HarmonyChannel::parse(trimmed), HarmonyChannel::Other))
+                {
+                    self.buf.clear();
+                    self.record_stripped(out);
+                    self.state = HealerState::VisibleProse;
+                    return false;
+                }
+                if self.config.strip_harmony_tokens {
+                    self.record_stripped(out);
+                } else {
+                    self.emit_harmony_origin(origin, out);
+                }
+            }
         }
         self.state = HealerState::VisibleProse;
         !self.buf.is_empty()
@@ -710,21 +666,19 @@ impl StreamMarkupHealer {
             let consumed = pos.saturating_add(closer.len());
             self.buf.drain(..consumed);
             self.state = if closer == HARMONY_START {
-                HealerState::HarmonyAfterStart
+                HealerState::HarmonyHeader {
+                    origin: HarmonyHeaderOrigin::Start,
+                }
             } else if closer == HARMONY_CHANNEL {
-                HealerState::HarmonyChannelHeader {
-                    prefix: HarmonyHeaderPrefix::ChannelOnly,
+                HealerState::HarmonyHeader {
+                    origin: HarmonyHeaderOrigin::Channel,
                 }
             } else {
                 HealerState::VisibleProse
             };
             self.line_indent = Some(0);
             self.escaped = false;
-            return !self.buf.is_empty()
-                || matches!(
-                    self.state,
-                    HealerState::HarmonyAfterStart | HealerState::HarmonyChannelHeader { .. }
-                );
+            return !self.buf.is_empty() || matches!(self.state, HealerState::HarmonyHeader { .. });
         }
         if final_eof {
             self.buf.clear();
@@ -739,15 +693,53 @@ impl StreamMarkupHealer {
         false
     }
 
-    fn step_dsml_envelope(&mut self, close_kind: DsmlEnvelopeKind, final_eof: bool) -> bool {
+    fn step_dsml_envelope(
+        &mut self,
+        close_kind: DsmlEnvelopeKind,
+        mut saw_newline_ws: bool,
+        final_eof: bool,
+        out: &mut StreamHealChunk,
+    ) -> bool {
         while !self.buf.is_empty() {
-            let Some(lt_pos) = self.buf.find('<') else {
-                self.buf.clear();
-                break;
-            };
-            if lt_pos > 0 {
-                self.buf.drain(..lt_pos);
+            let bytes = self.buf.as_bytes();
+            let mut idx = 0;
+            let mut found_angle = false;
+            let mut blank_line_end = None;
+
+            while let Some(&byte) = bytes.get(idx) {
+                if byte == b'<' {
+                    found_angle = true;
+                    break;
+                }
+                if byte == b'\n' {
+                    if saw_newline_ws {
+                        blank_line_end = Some(idx.saturating_add(1));
+                        break;
+                    }
+                    saw_newline_ws = true;
+                } else if !matches!(byte, b' ' | b'\t' | b'\r') {
+                    saw_newline_ws = false;
+                }
+                idx = idx.saturating_add(1);
             }
+
+            if let Some(end) = blank_line_end {
+                // Unclosed DSML envelope ends at the first blank line so trailing prose survives
+                // (matching `strip_dsml_tool_markup`, `CS-33`).
+                self.buf.drain(..end);
+                self.emit_visible("\n\n", out);
+                self.state = HealerState::VisibleProse;
+                return !self.buf.is_empty();
+            }
+
+            if idx > 0 {
+                self.buf.drain(..idx);
+            }
+
+            if !found_angle {
+                break;
+            }
+
             match classify_dsml_tag_at_start(&self.buf, final_eof) {
                 DsmlTagMatch::Complete { byte_len, kind } => {
                     self.buf.drain(..byte_len);
@@ -757,16 +749,29 @@ impl StreamMarkupHealer {
                         self.escaped = false;
                         return !self.buf.is_empty();
                     }
+                    saw_newline_ws = false;
                 }
-                DsmlTagMatch::Incomplete => return false,
+                DsmlTagMatch::Incomplete => {
+                    self.state = HealerState::InDsmlEnvelope {
+                        close_kind,
+                        saw_newline_ws,
+                    };
+                    return false;
+                }
                 DsmlTagMatch::NoMatch => {
                     self.buf.drain(..1);
+                    saw_newline_ws = false;
                 }
             }
         }
-        if final_eof {
-            self.state = HealerState::VisibleProse;
-        }
+        self.state = if final_eof {
+            HealerState::VisibleProse
+        } else {
+            HealerState::InDsmlEnvelope {
+                close_kind,
+                saw_newline_ws,
+            }
+        };
         false
     }
 }
@@ -778,7 +783,7 @@ fn find_visible_boundary(
 ) -> Option<usize> {
     let bytes = buf.as_bytes();
     for (idx, &byte) in bytes.iter().enumerate() {
-        if byte == b'<' {
+        if byte == b'<' && !escaped {
             return Some(idx);
         }
         if byte == b'`' && !escaped {
@@ -809,71 +814,25 @@ fn find_visible_boundary(
     None
 }
 
-fn match_thinking_opener(buf: &str) -> Option<(usize, ThinkingTagKind)> {
-    if buf.starts_with(THINK_OPEN) {
-        return Some((THINK_OPEN.len(), ThinkingTagKind::Think));
-    }
-    if buf.starts_with(THINKING_OPEN) {
-        return Some((THINKING_OPEN.len(), ThinkingTagKind::Thinking));
-    }
-    if buf.starts_with(SCRATCHPAD_OPEN) {
-        return Some((SCRATCHPAD_OPEN.len(), ThinkingTagKind::Scratchpad));
-    }
-    if buf.starts_with(GEMMA_THOUGHT_OPEN_CRLF) {
-        return Some((GEMMA_THOUGHT_OPEN_CRLF.len(), ThinkingTagKind::GemmaThought));
-    }
-    if buf.starts_with(GEMMA_THOUGHT_OPEN_LF) {
-        return Some((GEMMA_THOUGHT_OPEN_LF.len(), ThinkingTagKind::GemmaThought));
-    }
-    None
-}
-
-fn match_stray_thinking_closer(buf: &str) -> Option<usize> {
-    for &closer in &[
-        THINK_CLOSE,
-        THINKING_CLOSE,
-        SCRATCHPAD_CLOSE,
-        GEMMA_THOUGHT_CLOSE,
-    ] {
-        if buf.starts_with(closer) {
-            return Some(closer.len());
+fn match_fixed_visible_token(
+    buf: &str,
+    config: StreamHealConfig,
+) -> Option<(usize, FixedVisibleToken)> {
+    for &(token, kind) in FIXED_VISIBLE_TOKENS {
+        if kind.is_enabled(config) && buf.starts_with(token) {
+            return Some((token.len(), kind));
         }
     }
     None
 }
 
-fn match_standalone_harmony_token(buf: &str) -> Option<usize> {
-    for &token in &[
-        HARMONY_END,
-        HARMONY_MESSAGE,
-        HARMONY_CALL,
-        HARMONY_RETURN,
-        HARMONY_CONSTRAIN,
-    ] {
-        if buf.starts_with(token) {
-            return Some(token.len());
-        }
-    }
-    None
-}
-
-fn is_token_enabled(token: &str, config: StreamHealConfig) -> bool {
-    match token {
-        THINK_OPEN
-        | THINKING_OPEN
-        | SCRATCHPAD_OPEN
-        | GEMMA_THOUGHT_OPEN_LF
-        | GEMMA_THOUGHT_OPEN_CRLF => config.heal_thinking_blocks,
-        THINK_CLOSE | THINKING_CLOSE | SCRATCHPAD_CLOSE | GEMMA_THOUGHT_CLOSE => {
-            config.strip_stray_thinking_closers
-        }
-        HARMONY_START | HARMONY_CHANNEL => {
-            config.strip_harmony_tokens || config.heal_thinking_blocks
-        }
-        HARMONY_END | HARMONY_MESSAGE | HARMONY_CALL | HARMONY_RETURN | HARMONY_CONSTRAIN => {
-            config.strip_harmony_tokens
-        }
-        _ => false,
+fn find_harmony_header_abort(buf: &str) -> Option<usize> {
+    let nl_pos = buf.find('\n');
+    let tok_pos = find_earliest_token(buf, HARMONY_HEADER_ABORT_TOKENS).map(|(pos, _)| pos);
+    match (nl_pos, tok_pos) {
+        (Some(nl), Some(tok)) => Some(nl.min(tok)),
+        (Some(pos), None) | (None, Some(pos)) => Some(pos),
+        (None, None) => None,
     }
 }
 

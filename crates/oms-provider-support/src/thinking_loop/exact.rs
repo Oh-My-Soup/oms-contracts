@@ -146,10 +146,12 @@ impl ExactCycleScanner {
             let repeated_bytes = unit_len.saturating_mul(repeat_count);
             if has_letter_or_emoji(unit) {
                 let min_bytes =
-                    if unit_len <= config.exact_short_max_unit_bytes && !unit.contains('\n') {
-                        config.exact_short_min_repeated_bytes
-                    } else {
+                    if unit.contains('\n') || unit_len > config.exact_short_max_unit_bytes {
                         config.exact_long_min_repeated_bytes
+                    } else if is_single_token_with_separator(primitive_period(unit)) {
+                        config.exact_punctuation_min_repeated_bytes
+                    } else {
+                        config.exact_short_min_repeated_bytes
                     };
                 if repeated_bytes >= min_bytes {
                     let raw_run = unit_len.saturating_add(z_val).min(total);
@@ -255,6 +257,58 @@ pub(super) fn floor_char_boundary(text: &str, index: usize) -> usize {
 fn has_letter_or_emoji(unit: &str) -> bool {
     unit.chars()
         .any(|ch| ch.is_alphabetic() || is_pictographic_emoji(ch))
+}
+
+/// Return the shortest UTF-8 prefix whose exact repetition reconstructs `unit`.
+fn primitive_period(unit: &str) -> &str {
+    let bytes = unit.as_bytes();
+    let len = bytes.len();
+    for period in 1..=(len / 2) {
+        if len.is_multiple_of(period)
+            && unit.is_char_boundary(period)
+            && bytes.get(..len.saturating_sub(period)) == bytes.get(period..)
+        {
+            if let Some(prefix) = unit.get(..period) {
+                return prefix;
+            }
+        }
+    }
+    unit
+}
+
+/// Returns `true` when `unit` (viewed cyclically, since suffix periods can start at any offset
+/// within the repeated unit) consists of a single alphanumeric/underscore token plus separator
+/// characters (e.g. `"0x00, "`, `"ff "`, `"None, "`, or rotations like `"00, 0x"`, `"ne, No"`).
+fn is_single_token_with_separator(unit: &str) -> bool {
+    let mut has_token_char = false;
+    let mut has_separator = false;
+    let mut first_is_token = false;
+    let mut prev_is_token = false;
+    let mut transitions_to_token: usize = 0;
+
+    for (idx, ch) in unit.chars().enumerate() {
+        let is_token = ch.is_alphanumeric() || ch == '_';
+        if idx == 0 {
+            first_is_token = is_token;
+        }
+        if is_token {
+            has_token_char = true;
+            if idx > 0 && !prev_is_token {
+                transitions_to_token = transitions_to_token.saturating_add(1);
+            }
+        } else {
+            has_separator = true;
+        }
+        prev_is_token = is_token;
+    }
+
+    if !has_token_char || !has_separator {
+        return false;
+    }
+    if first_is_token && !prev_is_token {
+        transitions_to_token = transitions_to_token.saturating_add(1);
+    }
+    transitions_to_token == 1
 }
 
 fn is_pictographic_emoji(ch: char) -> bool {

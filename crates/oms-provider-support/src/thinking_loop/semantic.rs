@@ -36,6 +36,7 @@ pub(super) struct SemanticHit {
 struct WindowEntry {
     start_byte: usize,
     shingles: Vec<Hash128>,
+    anchors: Vec<Hash128>,
 }
 
 /// Bounded streaming semantic loop detector covering near-duplicate paragraphs and
@@ -73,7 +74,13 @@ impl SemanticLoopScanner {
         let shingle_bytes: usize = self
             .segment_window
             .iter()
-            .map(|entry| entry.shingles.len().saturating_mul(hash_size))
+            .map(|entry| {
+                entry
+                    .shingles
+                    .len()
+                    .saturating_add(entry.anchors.len())
+                    .saturating_mul(hash_size)
+            })
             .sum();
         let word_bytes: usize = self
             .word_window
@@ -246,6 +253,11 @@ impl SemanticLoopScanner {
                     .saturating_mul(u128::from(config.lex_stall_novelty_floor_bps));
 
         let anchors = extract_concrete_anchor_hashes(&prose);
+        let has_new_segment_anchor = anchors.iter().any(|anchor| {
+            self.segment_window
+                .iter()
+                .all(|entry| entry.anchors.binary_search(anchor).is_err())
+        });
         let has_new_anchor = anchors.iter().any(|anchor| {
             self.anchor_window
                 .iter()
@@ -264,6 +276,7 @@ impl SemanticLoopScanner {
         self.segment_window.push_back(WindowEntry {
             start_byte: effective_start,
             shingles,
+            anchors: anchors.clone(),
         });
         while self.segment_window.len() > config.segment_window {
             self.segment_window.pop_front();
@@ -279,7 +292,7 @@ impl SemanticLoopScanner {
         self.segment_count = self.segment_count.saturating_add(1);
 
         if self.segment_count >= config.segment_min_count {
-            if cluster >= config.segment_min_cluster {
+            if cluster >= config.segment_min_cluster && !has_new_segment_anchor {
                 return Some(SemanticHit {
                     excerpt_bytes: raw.len(),
                     repeat_count: cluster,

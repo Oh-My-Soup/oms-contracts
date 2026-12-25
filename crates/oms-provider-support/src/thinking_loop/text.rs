@@ -409,7 +409,7 @@ pub(super) fn jaccard_at_least(left: &[Hash128], right: &[Hash128], min_bps: u16
 }
 
 /// Extract canonicalized concrete anchors (backtick code spans, filenames/dotted members,
-/// multi-segment paths, `snake_case`, `camelCase`, `PascalCase`).
+/// multi-segment paths, `snake_case`, `camelCase`, `PascalCase`, and standalone numeric literals).
 pub(super) fn extract_concrete_anchor_hashes(prose: &str) -> Vec<Hash128> {
     let mut anchors = Vec::new();
 
@@ -450,6 +450,61 @@ pub(super) fn extract_concrete_anchor_hashes(prose: &str) -> Vec<Hash128> {
             let canonical = trimmed.to_lowercase();
             anchors.push(hash_128_slices(&[canonical.as_bytes()]));
         }
+    }
+
+    // Extract standalone numeric literals (decimal integers/floats and `0x` hex literals) so
+    // step-by-step proofs and traces checking distinct values count as introducing new anchors.
+    let bytes = prose.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
+        let prev_is_word = idx > 0
+            && bytes
+                .get(idx.saturating_sub(1))
+                .is_some_and(|prev| prev.is_ascii_alphanumeric() || *prev == b'_');
+        if byte.is_ascii_digit() && !prev_is_word {
+            let start = idx;
+            if byte == b'0'
+                && bytes
+                    .get(idx.saturating_add(1))
+                    .is_some_and(|next| matches!(next, b'x' | b'X'))
+                && bytes
+                    .get(idx.saturating_add(2))
+                    .is_some_and(u8::is_ascii_hexdigit)
+            {
+                idx = idx.saturating_add(2);
+                while bytes.get(idx).is_some_and(u8::is_ascii_hexdigit) {
+                    idx = idx.saturating_add(1);
+                }
+            } else {
+                while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                    idx = idx.saturating_add(1);
+                }
+                if bytes.get(idx) == Some(&b'.')
+                    && bytes
+                        .get(idx.saturating_add(1))
+                        .is_some_and(u8::is_ascii_digit)
+                {
+                    idx = idx.saturating_add(1);
+                    while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                        idx = idx.saturating_add(1);
+                    }
+                }
+            }
+            let next_is_word = bytes
+                .get(idx)
+                .is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_');
+            if !next_is_word {
+                if let Some(num) = prose.get(start..idx) {
+                    let canonical = num.to_ascii_lowercase();
+                    anchors.push(hash_128_slices(&[b"num:", canonical.as_bytes()]));
+                }
+            }
+            continue;
+        }
+        idx = idx.saturating_add(1);
     }
 
     anchors.sort_unstable();

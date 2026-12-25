@@ -92,36 +92,123 @@ pub struct HarmonyLeakDetection {
     pub signals: Vec<HarmonySignal>,
 }
 
-/// Parsed fields of a Harmony header (`<|channel|><channel> [to=<recipient>]<|message|>`).
+/// Typed Harmony channel name parsed from a `<|channel|>` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HarmonyHeader<'a> {
-    pub(super) channel: &'a str,
-    pub(super) has_tool_recipient: bool,
+pub(super) enum HarmonyChannel {
+    Analysis,
+    Final,
+    Commentary,
+    Other,
 }
 
-/// Parse the text between `<|channel|>` and `<|message|>`.
-pub(super) fn parse_harmony_channel_header(raw_header: &str) -> HarmonyHeader<'_> {
-    let trimmed = raw_header.trim_start();
-    let channel_end = trimmed
-        .find(|ch: char| ch == '<' || ch.is_whitespace())
-        .unwrap_or(trimmed.len());
-    let channel = trimmed.get(..channel_end).unwrap_or_default();
+impl HarmonyChannel {
+    pub(super) fn parse(raw: &str) -> Self {
+        match raw {
+            "analysis" => Self::Analysis,
+            "final" => Self::Final,
+            "commentary" => Self::Commentary,
+            _ => Self::Other,
+        }
+    }
+}
 
-    let mut has_tool_recipient = false;
-    for token in raw_header.split_whitespace() {
-        if let Some(recipient) = token.strip_prefix("to=") {
-            let clean = recipient.split('<').next().unwrap_or_default();
-            if !clean.is_empty() && clean != "assistant" {
-                has_tool_recipient = true;
-                break;
+/// Parsed fields of a unified Harmony header between `<|start|>` (or bare `<|channel|>`) and
+/// `<|message|>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ParsedHarmonyHeader<'a> {
+    pub(super) role: Option<&'a str>,
+    pub(super) recipient: Option<&'a str>,
+    pub(super) channel: Option<HarmonyChannel>,
+}
+
+impl ParsedHarmonyHeader<'_> {
+    /// Returns `true` when this header addresses a tool recipient (e.g. `to=functions.get_weather`)
+    /// or originates from a non-assistant tool role (e.g. `<|start|>functions.get_weather ...`).
+    pub(super) fn is_tool_message(&self) -> bool {
+        let has_tool_recipient = self
+            .recipient
+            .is_some_and(|recipient| !recipient.is_empty() && recipient != "assistant");
+        let has_tool_role = self
+            .role
+            .is_some_and(|role| !role.is_empty() && role != "assistant");
+        has_tool_recipient || has_tool_role
+    }
+}
+
+/// Parse the text between `<|start|>` (or bare `<|channel|>`) and `<|message|>`.
+///
+/// Handles recipients both before and after `<|channel|>`:
+/// - `<|start|>assistant<|channel|>commentary to=functions.edit<|constrain|>json<|message|>`
+/// - `<|start|>assistant to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>`
+/// - `<|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>`
+pub(super) fn parse_harmony_header(
+    raw_header: &str,
+    started_with_channel: bool,
+) -> ParsedHarmonyHeader<'_> {
+    let (pre_channel, post_channel) = if started_with_channel {
+        ("", Some(raw_header))
+    } else if let Some(ch_pos) = raw_header.find(HARMONY_CHANNEL) {
+        let pre = raw_header.get(..ch_pos).unwrap_or_default();
+        let post = raw_header
+            .get(ch_pos.saturating_add(HARMONY_CHANNEL.len())..)
+            .unwrap_or_default();
+        (pre, Some(post))
+    } else {
+        (raw_header, None)
+    };
+
+    let mut role: Option<&str> = None;
+    let mut recipient: Option<&str> = None;
+
+    let pre_trimmed = pre_channel.trim_start();
+    if !pre_trimmed.is_empty() {
+        let role_end = pre_trimmed
+            .find(|ch: char| ch == '<' || ch.is_whitespace())
+            .unwrap_or(pre_trimmed.len());
+        let first = pre_trimmed.get(..role_end).unwrap_or_default();
+        if let Some(rec) = first.strip_prefix("to=") {
+            if !rec.is_empty() {
+                recipient = Some(rec);
             }
+        } else if !first.is_empty() {
+            role = Some(first);
+        }
+        let rest = pre_trimmed.get(role_end..).unwrap_or_default();
+        if recipient.is_none() {
+            recipient = find_harmony_recipient(rest);
         }
     }
 
-    HarmonyHeader {
+    let channel = post_channel.and_then(|post| {
+        let trimmed = post.trim_start();
+        let ch_end = trimmed
+            .find(|ch: char| ch == '<' || ch.is_whitespace())
+            .unwrap_or(trimmed.len());
+        let name = trimmed.get(..ch_end).unwrap_or_default();
+        if recipient.is_none() {
+            let after_name = trimmed.get(ch_end..).unwrap_or_default();
+            recipient = find_harmony_recipient(after_name);
+        }
+        (!name.is_empty()).then(|| HarmonyChannel::parse(name))
+    });
+
+    ParsedHarmonyHeader {
+        role,
+        recipient,
         channel,
-        has_tool_recipient,
     }
+}
+
+fn find_harmony_recipient(text: &str) -> Option<&str> {
+    for token in text.split_whitespace() {
+        if let Some(recipient) = token.strip_prefix("to=") {
+            let clean = recipient.split('<').next().unwrap_or_default();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
 }
 
 /// Escape reserved Harmony control tokens (`<|start|>`, `<|end|>`, `<|message|>`, `<|channel|>`,
