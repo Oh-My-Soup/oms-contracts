@@ -132,7 +132,11 @@ impl InboundInvocation {
         let inner = &self.context.inner;
         let mut shutdown_rx = inner.shutdown_tx.subscribe();
         loop {
+            // Register the waiter BEFORE checking `pending_data_in_queue` under the lock so a
+            // concurrent `notify_waiters()` from the writer task can never be lost.
             let notified = self.data_drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let pending = {
                 let st = inner.lock_state();
                 st.check_open()?;
@@ -144,7 +148,7 @@ impl InboundInvocation {
                 return Ok(());
             }
             tokio::select! {
-                () = notified => {}
+                () = &mut notified => {}
                 _ = shutdown_rx.changed() => return Err(inner.close_reason_or("closed")),
             }
         }
@@ -244,12 +248,16 @@ impl InboundInvocationContext {
     pub async fn cancelled(&self) {
         let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
         loop {
+            // Register the waiter BEFORE checking `is_cancelled()` under the lock so a
+            // concurrent `notify_waiters()` on cancellation or teardown can never be lost.
             let notified = self.cancel_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }
             tokio::select! {
-                () = notified => {}
+                () = &mut notified => {}
                 _ = shutdown_rx.changed() => return,
             }
         }

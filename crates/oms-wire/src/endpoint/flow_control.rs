@@ -276,14 +276,21 @@ impl EndpointInner {
                 // Phase 1: Wait for peer flow-control credits WITHOUT holding a `data_tx`
                 // permit and WITHOUT mutating stream state.
                 loop {
+                    // Register both waiters BEFORE checking credit/cancel state under the lock so
+                    // a concurrent `WindowUpdate`, `Cancel`, or teardown `notify_waiters()` can
+                    // never be lost.
                     let window_notified = window_notify.notified();
                     let cancel_notified = cancel_notify.notified();
+                    tokio::pin!(window_notified);
+                    tokio::pin!(cancel_notified);
+                    window_notified.as_mut().enable();
+                    cancel_notified.as_mut().enable();
                     if self.lock_state().has_send_credit(request_id, charge)? {
                         break;
                     }
                     tokio::select! {
-                        () = window_notified => {}
-                        () = cancel_notified => {}
+                        () = &mut window_notified => {}
+                        () = &mut cancel_notified => {}
                         _ = shutdown_rx.changed() => return Err(self.close_reason_or("closed")),
                     }
                 }
@@ -291,10 +298,13 @@ impl EndpointInner {
                 // Phase 2: Reserve outbound `data_tx` channel capacity BEFORE mutating
                 // `send_window_available` or `pending_data_in_queue`.
                 let cancel_notified = cancel_notify.notified();
+                tokio::pin!(cancel_notified);
+                cancel_notified.as_mut().enable();
                 self.lock_state().has_send_credit(request_id, charge)?;
                 let permit = tokio::select! {
                     biased;
-                    () = cancel_notified => {
+                    () = &mut cancel_notified => {
+                        self.lock_state().has_send_credit(request_id, charge)?;
                         return Err(WireError::ConnectionClosed("invocation cancelled".into()));
                     }
                     _ = shutdown_rx.changed() => return Err(self.close_reason_or("closed")),
