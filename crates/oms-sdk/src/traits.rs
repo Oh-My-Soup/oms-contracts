@@ -3,7 +3,7 @@
 
 mod host_fs;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -601,6 +601,20 @@ pub struct HttpBrokerStreamResponse {
 #[async_trait]
 pub trait HttpCredentialBroker: Send + Sync {
     async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError>;
+
+    /// Execute an HTTP request against addresses resolved and policy-validated by the caller.
+    ///
+    /// Implementations must connect only to `pinned_addrs` for the request URL's host. The default
+    /// denies the request so brokers cannot silently discard the DNS binding.
+    async fn execute_http_pinned(
+        &self,
+        _req: HttpBrokerRequest,
+        _pinned_addrs: &[SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "HTTP credential broker does not support caller-pinned DNS".to_owned(),
+        ))
+    }
 
     /// Execute an authorized HTTP request and stream response body chunks incrementally.
     ///
