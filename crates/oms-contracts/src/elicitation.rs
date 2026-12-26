@@ -12,6 +12,8 @@
 //! cardinality, numeric finiteness, and byte-length bounds (`CS-34`, `CS-37`) on both
 //! construction and deserialization.
 
+mod deserialize;
+mod deserialize_response;
 mod validation;
 
 #[cfg(test)]
@@ -19,11 +21,17 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeSeed},
+};
 
-use self::validation::{
-    deserialize_bounded_choices, deserialize_bounded_fields, deserialize_bounded_string_vec,
-    validate_field_kind, validate_identifier, validate_non_empty_text, validate_response_map,
+use self::{
+    deserialize::{FieldSeed, SchemaSeed},
+    deserialize_response::{FieldValueSeed, deserialize_bounded_response},
+    validation::{
+        validate_field_kind, validate_identifier, validate_non_empty_text, validate_response_map,
+    },
 };
 use crate::{
     error::ContractError,
@@ -133,8 +141,8 @@ impl<'de> Deserialize<'de> for ElicitationChoice {
 }
 
 /// Typed schema definition of one interactive [`ElicitationField`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ElicitationFieldKind {
     /// Free-text or single-choice string input.
     String {
@@ -148,11 +156,7 @@ pub enum ElicitationFieldKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<ElicitationStringFormat>,
         /// Optional closed list of selectable choices (when non-empty, renders as a select control).
-        #[serde(
-            default,
-            skip_serializing_if = "Vec::is_empty",
-            deserialize_with = "deserialize_bounded_choices"
-        )]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         choices: Vec<ElicitationChoice>,
         /// Optional default string value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,14 +201,9 @@ pub enum ElicitationFieldKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_items: Option<u32>,
         /// Non-empty closed list of selectable choices.
-        #[serde(deserialize_with = "deserialize_bounded_choices")]
         choices: Vec<ElicitationChoice>,
         /// Optional default selected choice values.
-        #[serde(
-            default,
-            skip_serializing_if = "Vec::is_empty",
-            deserialize_with = "deserialize_bounded_string_vec"
-        )]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         default: Vec<String>,
     },
     /// Bounded nested field group (depth-limited to [`MAX_ELICITATION_SCHEMA_DEPTH`]).
@@ -230,19 +229,6 @@ pub struct ElicitationField {
     pub required: bool,
     /// Typed schema constraint and control kind for this field.
     pub kind: ElicitationFieldKind,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawElicitationField {
-    name: String,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    required: bool,
-    kind: ElicitationFieldKind,
 }
 
 impl ElicitationField {
@@ -346,14 +332,12 @@ impl<'de> Deserialize<'de> for ElicitationField {
     where
         D: Deserializer<'de>,
     {
-        let raw = RawElicitationField::deserialize(deserializer)?;
-        let field = Self {
-            name: raw.name,
-            title: raw.title,
-            description: raw.description,
-            required: raw.required,
-            kind: raw.kind,
-        };
+        let mut remaining_fields = MAX_ELICITATION_FIELDS;
+        let field = FieldSeed {
+            depth: 1,
+            remaining_fields: &mut remaining_fields,
+        }
+        .deserialize(deserializer)?;
         field.validate().map_err(de::Error::custom)?;
         Ok(field)
     }
@@ -369,13 +353,6 @@ impl<'de> Deserialize<'de> for ElicitationField {
 pub struct ElicitationSchema {
     /// Ordered form fields presented to the user.
     pub fields: Vec<ElicitationField>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawElicitationSchema {
-    #[serde(deserialize_with = "deserialize_bounded_fields")]
-    fields: Vec<ElicitationField>,
 }
 
 impl ElicitationSchema {
@@ -460,8 +437,12 @@ impl<'de> Deserialize<'de> for ElicitationSchema {
     where
         D: Deserializer<'de>,
     {
-        let raw = RawElicitationSchema::deserialize(deserializer)?;
-        let schema = Self { fields: raw.fields };
+        let mut remaining_fields = MAX_ELICITATION_FIELDS;
+        let schema = SchemaSeed {
+            depth: 1,
+            remaining_fields: &mut remaining_fields,
+        }
+        .deserialize(deserializer)?;
         schema.validate().map_err(de::Error::custom)?;
         Ok(schema)
     }
@@ -559,13 +540,8 @@ pub enum ElicitationActionDto {
 }
 
 /// Typed value submitted for one [`ElicitationField`] inside an accepted [`ElicitationResponseDto`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ElicitationFieldValue {
     /// Submitted string value.
     String(String),
@@ -579,6 +555,20 @@ pub enum ElicitationFieldValue {
     MultiSelect(Vec<String>),
     /// Submitted nested group values.
     Group(BTreeMap<String, Self>),
+}
+
+impl<'de> Deserialize<'de> for ElicitationFieldValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut remaining_entries = MAX_ELICITATION_FIELDS;
+        FieldValueSeed {
+            depth: 1,
+            remaining_entries: &mut remaining_entries,
+        }
+        .deserialize(deserializer)
+    }
 }
 
 /// Frontend reply to an [`ElicitationRequestDto`] returned exclusively over `HostUiPort` (`R16`).
@@ -600,17 +590,6 @@ pub struct ElicitationResponseDto {
     /// Explicit channel binding proving `HostUiPort`-only delivery (`R16`).
     #[serde(default)]
     pub channel: ElicitationChannel,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawElicitationResponseDto {
-    request_id: String,
-    action: ElicitationActionDto,
-    #[serde(default)]
-    content: Option<BTreeMap<String, ElicitationFieldValue>>,
-    #[serde(default)]
-    channel: ElicitationChannel,
 }
 
 impl ElicitationResponseDto {
@@ -682,7 +661,7 @@ impl<'de> Deserialize<'de> for ElicitationResponseDto {
     where
         D: Deserializer<'de>,
     {
-        let raw = RawElicitationResponseDto::deserialize(deserializer)?;
+        let raw = deserialize_bounded_response(deserializer)?;
         let response = Self {
             request_id: raw.request_id,
             action: raw.action,

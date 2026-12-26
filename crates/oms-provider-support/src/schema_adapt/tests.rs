@@ -373,3 +373,114 @@ fn ollama_and_generic_targets_normalize_dialects_while_preserving_supported_keyw
     assert!(generic.get("x-oms-path").is_none());
     assert_eq!(generic["properties"]["count"]["minimum"], json!(1));
 }
+
+#[test]
+fn openai_strict_rejects_unsupported_combinators_tuples_and_itemless_arrays_and_deduplicates_nulls()
+{
+    for unrepresentable in [
+        json!({ "type": "object", "properties": { "choice": { "oneOf": [{ "type": "string" }, { "type": "integer" }] } }, "required": ["choice"] }),
+        json!({ "type": "object", "properties": { "combo": { "allOf": [{ "type": "string" }, { "enum": ["a"] }] } }, "required": ["combo"] }),
+        json!({ "type": "object", "properties": { "tuple": { "type": "array", "prefixItems": [{ "type": "string" }] } }, "required": ["tuple"] }),
+        json!({ "type": "object", "properties": { "tuple": { "type": "array", "items": [{ "type": "string" }] } }, "required": ["tuple"] }),
+        json!({ "type": "object", "properties": { "untyped_arr": { "type": "array" } }, "required": ["untyped_arr"] }),
+    ] {
+        assert!(
+            matches!(
+                adapt_tool_schema(&unrepresentable, SchemaTarget::OpenAiStrict),
+                Err(SchemaAdaptError::UnrepresentableStrictNode { .. })
+            ),
+            "expected strict rejection for {unrepresentable}"
+        );
+    }
+
+    let edge_schema = json!({
+        "type": "object",
+        "properties": {
+            "bare_default": { "type": "string", "default": "auto" },
+            "already_null": { "type": "null", "nullable": true },
+            "nullable_union": { "type": ["string", "string", "null"], "nullable": true },
+            "single_all_of": {
+                "description": "Outer description wins",
+                "allOf": [{ "type": "string", "description": "Inner description loses" }]
+            }
+        },
+        "required": ["bare_default", "already_null", "nullable_union", "single_all_of"]
+    });
+
+    let adapted = adapt_tool_schema(&edge_schema, SchemaTarget::OpenAiStrict).unwrap();
+    assert_eq!(
+        adapted["properties"]["bare_default"]["description"],
+        json!("(default: auto)")
+    );
+    assert_eq!(
+        adapted["properties"]["already_null"],
+        json!({ "type": "null" })
+    );
+    // Duplicate `string` and duplicate `nullable: true` collapse cleanly to two unique branches.
+    assert_eq!(
+        adapted["properties"]["nullable_union"],
+        json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] })
+    );
+    assert_eq!(
+        adapted["properties"]["single_all_of"]["description"],
+        json!("Outer description wins")
+    );
+}
+
+#[test]
+fn gemini_vertex_and_ollama_handle_min_max_properties_multi_type_keywords_and_null_only_types() {
+    let schema = json!({
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": 4,
+        "properties": {
+            "only_null": { "type": ["null"] },
+            "hybrid": {
+                "type": ["string", "object"],
+                "minLength": 2,
+                "properties": {
+                    "id": { "type": "string" }
+                },
+                "required": ["id"]
+            }
+        }
+    });
+
+    let gemini = adapt_tool_schema(&schema, SchemaTarget::Gemini).unwrap();
+    assert!(gemini.get("minProperties").is_none());
+    assert!(gemini.get("maxProperties").is_none());
+    let root_desc = gemini["description"].as_str().unwrap();
+    assert!(root_desc.contains("minProperties"));
+    assert!(root_desc.contains("maxProperties"));
+    assert_eq!(gemini["properties"]["only_null"], json!({ "type": "null" }));
+
+    let ollama = adapt_tool_schema(&schema, SchemaTarget::Ollama).unwrap();
+    assert_eq!(ollama["properties"]["only_null"], json!({ "type": "null" }));
+    let hybrid = &ollama["properties"]["hybrid"];
+    // Type-specific keywords must move onto their matching branches rather than staying on outer node.
+    assert!(hybrid.get("properties").is_none());
+    assert!(hybrid.get("required").is_none());
+    assert!(hybrid.get("minLength").is_none());
+    assert_eq!(
+        hybrid["anyOf"],
+        json!([
+            { "type": "string", "minLength": 2 },
+            { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }
+        ])
+    );
+
+    // Nested arrays inside Gemini/Vertex schemas respect depth caps.
+    let mut nested_array = json!({ "type": "string" });
+    for _ in 0..8 {
+        nested_array = json!([nested_array]);
+    }
+    let array_depth_schema = json!({
+        "type": "object",
+        "properties": { "deep": { "type": "array", "items": nested_array } }
+    });
+    let tight = SchemaAdaptLimits::new(4, 1_024, 64 * 1024).unwrap();
+    assert!(matches!(
+        adapt_tool_schema_with_limits(&array_depth_schema, SchemaTarget::Gemini, tight),
+        Err(SchemaAdaptError::MaxDepthExceeded { max_depth: 4 })
+    ));
+}

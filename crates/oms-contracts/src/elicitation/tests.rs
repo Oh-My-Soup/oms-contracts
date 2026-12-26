@@ -224,3 +224,146 @@ fn elicitation_deserialization_rejects_trusted_approval_channel_and_malformed_pa
     );
     assert!(non_finite_number.is_err());
 }
+
+#[test]
+fn elicitation_streaming_deserializer_rejects_deep_or_oversized_schema_and_response_trees() {
+    // Deeply nested schema JSON exceeding MAX_ELICITATION_SCHEMA_DEPTH fails during deserialization.
+    let mut deep_schema = r#"{"fields":[{"name":"leaf","kind":{"type":"boolean"}}]}"#.to_owned();
+    for level in 0..12 {
+        deep_schema = format!(
+            r#"{{"fields":[{{"name":"g_{level}","kind":{{"type":"group","schema":{deep_schema}}}}}]}}"#
+        );
+    }
+    assert!(serde_json::from_str::<ElicitationSchema>(&deep_schema).is_err());
+
+    // Cumulative fields across nested groups exceeding MAX_ELICITATION_FIELDS fail during deserialization.
+    let group_children: Vec<String> = (0..35)
+        .map(|idx| format!(r#"{{"name":"f_{idx}","kind":{{"type":"boolean"}}}}"#))
+        .collect();
+    let child_list = group_children.join(",");
+    let cumulative_json = format!(
+        r#"{{"fields":[{{"name":"g1","kind":{{"type":"group","schema":{{"fields":[{child_list}]}}}}}},{{"name":"g2","kind":{{"type":"group","schema":{{"fields":[{child_list}]}}}}}}]}}"#
+    );
+    assert!(serde_json::from_str::<ElicitationSchema>(&cumulative_json).is_err());
+
+    // Deeply nested response JSON exceeding MAX_ELICITATION_SCHEMA_DEPTH fails during deserialization.
+    let mut deep_resp = r#"{"leaf":{"kind":"boolean","value":true}}"#.to_owned();
+    for level in 0..12 {
+        deep_resp = format!(r#"{{"g_{level}":{{"kind":"group","value":{deep_resp}}}}}"#);
+    }
+    let response_json =
+        format!(r#"{{"request_id":"req-1","action":"accept","content":{deep_resp}}}"#);
+    assert!(serde_json::from_str::<ElicitationResponseDto>(&response_json).is_err());
+
+    // Response map with > MAX_ELICITATION_FIELDS entries fails during deserialization.
+    let many_entries: Vec<String> = (0..=MAX_ELICITATION_FIELDS)
+        .map(|idx| format!(r#""k_{idx}":{{"kind":"boolean","value":true}}"#))
+        .collect();
+    let oversized_resp = format!(
+        r#"{{"request_id":"req-1","action":"accept","content":{{{}}}}}"#,
+        many_entries.join(",")
+    );
+    assert!(serde_json::from_str::<ElicitationResponseDto>(&oversized_resp).is_err());
+
+    // Out-of-order `"value"` before `"kind"` still roundtrips cleanly when bounded.
+    let reordered = r#"{
+        "request_id": "req-reordered",
+        "action": "accept",
+        "content": {
+            "group_field": {
+                "value": { "inner": { "value": "ok", "kind": "string" } },
+                "kind": "group"
+            }
+        }
+    }"#;
+    let decoded: ElicitationResponseDto = serde_json::from_str(reordered).unwrap();
+    assert_eq!(decoded.request_id, "req-reordered");
+}
+
+#[test]
+fn elicitation_validation_enforces_string_default_length_and_multiselect_bounds_and_uniqueness() {
+    assert!(
+        ElicitationField::new(
+            "too_short_default",
+            ElicitationFieldKind::String {
+                min_length: Some(5),
+                max_length: Some(10),
+                format: None,
+                choices: Vec::new(),
+                default: Some("abc".to_owned()),
+            },
+            false,
+        )
+        .is_err()
+    );
+
+    assert!(
+        ElicitationField::new(
+            "too_long_default",
+            ElicitationFieldKind::String {
+                min_length: Some(1),
+                max_length: Some(3),
+                format: None,
+                choices: Vec::new(),
+                default: Some("abcdef".to_owned()),
+            },
+            false,
+        )
+        .is_err()
+    );
+
+    let choices = vec![
+        ElicitationChoice::new("a", None).unwrap(),
+        ElicitationChoice::new("b", None).unwrap(),
+        ElicitationChoice::new("c", None).unwrap(),
+    ];
+
+    assert!(
+        ElicitationField::new(
+            "dup_default",
+            ElicitationFieldKind::MultiSelect {
+                min_items: Some(1),
+                max_items: Some(3),
+                choices: choices.clone(),
+                default: vec!["a".to_owned(), "a".to_owned()],
+            },
+            false,
+        )
+        .is_err()
+    );
+
+    assert!(
+        ElicitationField::new(
+            "under_min_default",
+            ElicitationFieldKind::MultiSelect {
+                min_items: Some(2),
+                max_items: Some(3),
+                choices: choices.clone(),
+                default: vec!["a".to_owned()],
+            },
+            false,
+        )
+        .is_err()
+    );
+
+    assert!(
+        ElicitationField::new(
+            "over_max_default",
+            ElicitationFieldKind::MultiSelect {
+                min_items: Some(1),
+                max_items: Some(1),
+                choices,
+                default: vec!["a".to_owned(), "b".to_owned()],
+            },
+            false,
+        )
+        .is_err()
+    );
+
+    let mut dup_response = BTreeMap::new();
+    dup_response.insert(
+        "regions".to_owned(),
+        ElicitationFieldValue::MultiSelect(vec!["us-east".to_owned(), "us-east".to_owned()]),
+    );
+    assert!(ElicitationResponseDto::accept("req-dup", dup_response).is_err());
+}

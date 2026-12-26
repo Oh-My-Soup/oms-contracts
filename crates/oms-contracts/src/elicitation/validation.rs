@@ -2,12 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{
-    Deserialize, Deserializer,
-    de::{self, IgnoredAny, SeqAccess, Visitor},
-};
-
-use super::{ElicitationChoice, ElicitationField, ElicitationFieldKind, ElicitationFieldValue};
+use super::{ElicitationChoice, ElicitationFieldKind, ElicitationFieldValue};
 use crate::{
     error::ContractError,
     ids::MAX_BOUNDED_ID_LEN,
@@ -45,6 +40,29 @@ pub(super) fn validate_field_kind(
                     default_value,
                     MAX_ELICITATION_RESPONSE_VALUE_BYTES,
                 )?;
+                let char_len = default_value.chars().count();
+                if let Some(min_len) = min_length {
+                    let min_usize = usize::try_from(*min_len).unwrap_or(usize::MAX);
+                    if char_len < min_usize {
+                        return Err(ContractError::InvalidParameter {
+                            field: "elicitation.field.string.default",
+                            reason: format!(
+                                "default char length ({char_len}) is below min_length ({min_len})"
+                            ),
+                        });
+                    }
+                }
+                if let Some(max_len) = max_length {
+                    let max_usize = usize::try_from(*max_len).unwrap_or(usize::MAX);
+                    if char_len > max_usize {
+                        return Err(ContractError::InvalidParameter {
+                            field: "elicitation.field.string.default",
+                            reason: format!(
+                                "default char length ({char_len}) exceeds max_length ({max_len})"
+                            ),
+                        });
+                    }
+                }
                 if !choices.is_empty() && !choices.iter().any(|item| item.value == *default_value) {
                     return Err(ContractError::InvalidParameter {
                         field: "elicitation.field.string.default",
@@ -150,7 +168,40 @@ pub(super) fn validate_field_kind(
                     actual: default.len(),
                 });
             }
+            if !default.is_empty() {
+                if let Some(min_count) = min_items {
+                    let min_usize = usize::try_from(*min_count).unwrap_or(usize::MAX);
+                    if default.len() < min_usize {
+                        return Err(ContractError::InvalidParameter {
+                            field: "elicitation.field.multi_select.default",
+                            reason: format!(
+                                "default item count ({}) is below min_items ({min_count})",
+                                default.len()
+                            ),
+                        });
+                    }
+                }
+                if let Some(max_count) = max_items {
+                    let max_usize = usize::try_from(*max_count).unwrap_or(usize::MAX);
+                    if default.len() > max_usize {
+                        return Err(ContractError::InvalidParameter {
+                            field: "elicitation.field.multi_select.default",
+                            reason: format!(
+                                "default item count ({}) exceeds max_items ({max_count})",
+                                default.len()
+                            ),
+                        });
+                    }
+                }
+            }
+            let mut seen_defaults = BTreeSet::new();
             for item in default {
+                if !seen_defaults.insert(item.as_str()) {
+                    return Err(ContractError::InvalidParameter {
+                        field: "elicitation.field.multi_select.default",
+                        reason: format!("duplicate default choice `{item}`"),
+                    });
+                }
                 if !choices.iter().any(|choice| choice.value == *item) {
                     return Err(ContractError::InvalidParameter {
                         field: "elicitation.field.multi_select.default",
@@ -261,12 +312,19 @@ fn validate_response_value(
                     actual: items.len(),
                 });
             }
+            let mut seen_items = BTreeSet::new();
             for item in items {
                 validate_bounded_utf8_no_nul(
                     "elicitation.response.multi_select.item",
                     item,
                     MAX_ELICITATION_FIELD_TEXT_BYTES,
                 )?;
+                if !seen_items.insert(item.as_str()) {
+                    return Err(ContractError::InvalidParameter {
+                        field: "elicitation.response.multi_select",
+                        reason: format!("duplicate multi-select response value `{item}`"),
+                    });
+                }
             }
             Ok(())
         }
@@ -354,88 +412,4 @@ fn validate_finite(field: &'static str, value: f64) -> Result<(), ContractError>
         });
     }
     Ok(())
-}
-
-pub(super) fn deserialize_bounded_fields<'de, D>(
-    deserializer: D,
-) -> Result<Vec<ElicitationField>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    deserialize_bounded_vec(deserializer, MAX_ELICITATION_FIELDS, "elicitation fields")
-}
-
-pub(super) fn deserialize_bounded_choices<'de, D>(
-    deserializer: D,
-) -> Result<Vec<ElicitationChoice>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    deserialize_bounded_vec(deserializer, MAX_ELICITATION_CHOICES, "elicitation choices")
-}
-
-pub(super) fn deserialize_bounded_string_vec<'de, D>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    deserialize_bounded_vec(deserializer, MAX_ELICITATION_CHOICES, "default choices")
-}
-
-fn deserialize_bounded_vec<'de, D, T>(
-    deserializer: D,
-    max_items: usize,
-    label: &'static str,
-) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct BoundedVecVisitor<T> {
-        max_items: usize,
-        label: &'static str,
-        marker: std::marker::PhantomData<T>,
-    }
-
-    impl<'de, T> Visitor<'de> for BoundedVecVisitor<T>
-    where
-        T: Deserialize<'de>,
-    {
-        type Value = Vec<T>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(
-                formatter,
-                "a sequence of at most {} {}",
-                self.max_items, self.label
-            )
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(self.max_items));
-            while items.len() < self.max_items {
-                let Some(item) = seq.next_element()? else {
-                    return Ok(items);
-                };
-                items.push(item);
-            }
-            if seq.next_element::<IgnoredAny>()?.is_some() {
-                return Err(de::Error::custom(format!(
-                    "schema limit exceeded for `{}`: max {}",
-                    self.label, self.max_items
-                )));
-            }
-            Ok(items)
-        }
-    }
-
-    deserializer.deserialize_seq(BoundedVecVisitor {
-        max_items,
-        label,
-        marker: std::marker::PhantomData,
-    })
 }

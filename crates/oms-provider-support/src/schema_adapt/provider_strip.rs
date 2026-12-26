@@ -23,6 +23,8 @@ const GOOGLE_UNSUPPORTED_FIELDS: &[&str] = &[
     "minItems",
     "maxItems",
     "uniqueItems",
+    "minProperties",
+    "maxProperties",
     "contains",
     "minContains",
     "maxContains",
@@ -267,15 +269,23 @@ fn normalize_google_node(
                     }
                 }
             }
-            if has_null {
-                out.insert("nullable".to_owned(), Value::Bool(true));
-            }
             match non_null_types.as_slice() {
+                [] if has_null => {
+                    out.remove("nullable");
+                    out.insert("type".to_owned(), Value::String("null".to_owned()));
+                    drop_foreign_type_keywords(&mut out, "null");
+                }
                 [single_type] => {
+                    if has_null {
+                        out.insert("nullable".to_owned(), Value::Bool(true));
+                    }
                     out.insert("type".to_owned(), Value::String((*single_type).to_owned()));
                     drop_foreign_type_keywords(&mut out, single_type);
                 }
                 many if many.len() >= 2 => {
+                    if has_null {
+                        out.insert("nullable".to_owned(), Value::Bool(true));
+                    }
                     let type_specific = extract_all_type_specific_keywords(&mut out);
                     let mut branches = Vec::with_capacity(many.len());
                     for variant_type in many {
@@ -323,10 +333,21 @@ fn normalize_google_child(
             obj, depth, limits, budget, is_vertex,
         )?)),
         Value::Array(items) => {
+            if depth > limits.max_depth {
+                return Err(SchemaAdaptError::MaxDepthExceeded {
+                    max_depth: limits.max_depth,
+                });
+            }
+            budget.charge_node(2)?;
+            let next_depth = depth
+                .checked_add(1)
+                .ok_or(SchemaAdaptError::MaxDepthExceeded {
+                    max_depth: limits.max_depth,
+                })?;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(normalize_google_child(
-                    item, depth, limits, budget, is_vertex,
+                    item, next_depth, limits, budget, is_vertex,
                 )?);
             }
             Ok(Value::Array(out))
@@ -354,27 +375,14 @@ fn normalize_ollama_node(
         })?;
 
     let mut out = Map::new();
-    let mut nullable_flag = false;
+    let mut nullable_flag = node.get("nullable") == Some(&Value::Bool(true));
 
     for (key, value) in node {
-        if OLLAMA_UNSUPPORTED_FIELDS.contains(&key.as_str()) {
-            continue;
-        }
-        if key == "nullable" {
-            if value == &Value::Bool(true) {
-                nullable_flag = true;
-            }
-            continue;
-        }
-        if key == "const" {
-            let mut enum_values = match out.get("enum") {
-                Some(Value::Array(existing)) => existing.clone(),
-                _ => Vec::new(),
-            };
-            if !enum_values.iter().any(|existing| existing == value) {
-                enum_values.push(value.clone());
-            }
-            out.insert("enum".to_owned(), Value::Array(enum_values));
+        if OLLAMA_UNSUPPORTED_FIELDS.contains(&key.as_str())
+            || key == "nullable"
+            || key == "type"
+            || key == "const"
+        {
             continue;
         }
         if key == "properties" {
@@ -418,35 +426,76 @@ fn normalize_ollama_node(
                 continue;
             }
         }
-        if key == "type" {
-            if let Some(type_entries) = value.as_array() {
-                let mut has_null = false;
-                let mut non_null: Vec<&str> = Vec::new();
-                for entry in type_entries {
-                    if let Some(type_name) = entry.as_str() {
-                        if type_name == "null" {
-                            has_null = true;
-                        } else if !non_null.contains(&type_name) {
-                            non_null.push(type_name);
-                        }
+        out.insert(key.clone(), value.clone());
+    }
+
+    if let Some(const_val) = node.get("const") {
+        let mut enum_values = match out.get("enum") {
+            Some(Value::Array(existing)) => existing.clone(),
+            _ => Vec::new(),
+        };
+        if !enum_values.iter().any(|existing| existing == const_val) {
+            enum_values.push(const_val.clone());
+        }
+        out.insert("enum".to_owned(), Value::Array(enum_values));
+    }
+
+    match node.get("type") {
+        Some(Value::String(scalar_type)) => {
+            out.insert("type".to_owned(), Value::String(scalar_type.clone()));
+            drop_foreign_ollama_keywords(&mut out, scalar_type);
+        }
+        Some(Value::Array(type_entries)) => {
+            let mut has_null = false;
+            let mut non_null: Vec<&str> = Vec::new();
+            for entry in type_entries {
+                if let Some(type_name) = entry.as_str() {
+                    if type_name == "null" {
+                        has_null = true;
+                    } else if !non_null.contains(&type_name) {
+                        non_null.push(type_name);
                     }
                 }
-                if has_null {
-                    nullable_flag = true;
+            }
+            match non_null.as_slice() {
+                [] if has_null => {
+                    nullable_flag = false;
+                    out.insert("type".to_owned(), Value::String("null".to_owned()));
+                    drop_foreign_ollama_keywords(&mut out, "null");
                 }
-                if let [single] = non_null.as_slice() {
+                [single] => {
+                    if has_null {
+                        nullable_flag = true;
+                    }
                     out.insert("type".to_owned(), Value::String((*single).to_owned()));
-                } else if non_null.len() >= 2 {
-                    let branches = non_null
-                        .into_iter()
-                        .map(|variant| json!({ "type": variant }))
-                        .collect();
+                    drop_foreign_ollama_keywords(&mut out, single);
+                }
+                many if many.len() >= 2 => {
+                    let type_specific = extract_all_ollama_type_specific_keywords(&mut out);
+                    let mut branches = Vec::with_capacity(many.len().saturating_add(1));
+                    for variant_type in many {
+                        let mut branch = Map::new();
+                        branch.insert("type".to_owned(), Value::String((*variant_type).to_owned()));
+                        for (spec_key, spec_val) in &type_specific {
+                            if ollama_keyword_belongs_to_type(spec_key, variant_type) {
+                                branch.insert(spec_key.clone(), spec_val.clone());
+                            }
+                        }
+                        if *variant_type == "object" && !branch.contains_key("properties") {
+                            branch.insert("properties".to_owned(), Value::Object(Map::new()));
+                        }
+                        branches.push(Value::Object(branch));
+                    }
+                    if has_null || nullable_flag {
+                        branches.push(json!({ "type": "null" }));
+                        nullable_flag = false;
+                    }
                     append_any_of(&mut out, branches);
                 }
-                continue;
+                _ => {}
             }
         }
-        out.insert(key.clone(), value.clone());
+        _ => {}
     }
 
     if !out.contains_key("type") && out.get("properties").is_some_and(Value::is_object) {
@@ -457,17 +506,27 @@ fn normalize_ollama_node(
         out.insert("properties".to_owned(), Value::Object(Map::new()));
     }
 
-    if nullable_flag {
-        let description = out.remove("description");
-        let mut wrapper = Map::new();
-        wrapper.insert(
-            "anyOf".to_owned(),
-            Value::Array(vec![Value::Object(out), json!({ "type": "null" })]),
-        );
-        if let Some(desc) = description {
-            wrapper.insert("description".to_owned(), desc);
+    if nullable_flag && out.get("type").and_then(Value::as_str) != Some("null") {
+        let already_has_null = out
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|entry| {
+                    entry.as_object().and_then(|obj| obj.get("type")) == Some(&json!("null"))
+                })
+            });
+        if !already_has_null {
+            let description = out.remove("description");
+            let mut wrapper = Map::new();
+            wrapper.insert(
+                "anyOf".to_owned(),
+                Value::Array(vec![Value::Object(out), json!({ "type": "null" })]),
+            );
+            if let Some(desc) = description {
+                wrapper.insert("description".to_owned(), desc);
+            }
+            return Ok(wrapper);
         }
-        return Ok(wrapper);
     }
 
     Ok(out)
@@ -622,6 +681,77 @@ fn extract_all_type_specific_keywords(node: &mut Map<String, Value>) -> Vec<(Str
     let matching_keys: Vec<String> = node
         .keys()
         .filter(|key| is_any_type_specific_keyword(key))
+        .cloned()
+        .collect();
+    let mut extracted = Vec::with_capacity(matching_keys.len());
+    for key in matching_keys {
+        if let Some(val) = node.remove(&key) {
+            extracted.push((key, val));
+        }
+    }
+    extracted
+}
+
+fn ollama_keyword_belongs_to_type(keyword: &str, schema_type: &str) -> bool {
+    match schema_type {
+        "object" => matches!(
+            keyword,
+            "properties" | "required" | "additionalProperties" | "minProperties" | "maxProperties"
+        ),
+        "array" => matches!(keyword, "items" | "minItems" | "maxItems" | "uniqueItems"),
+        "string" => matches!(keyword, "minLength" | "maxLength" | "pattern" | "format"),
+        "number" | "integer" => matches!(
+            keyword,
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
+        ),
+        _ => false,
+    }
+}
+
+fn is_any_ollama_type_specific_keyword(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "properties"
+            | "required"
+            | "additionalProperties"
+            | "minProperties"
+            | "maxProperties"
+            | "items"
+            | "minItems"
+            | "maxItems"
+            | "uniqueItems"
+            | "minLength"
+            | "maxLength"
+            | "pattern"
+            | "format"
+            | "minimum"
+            | "maximum"
+            | "exclusiveMinimum"
+            | "exclusiveMaximum"
+            | "multipleOf"
+    )
+}
+
+fn drop_foreign_ollama_keywords(node: &mut Map<String, Value>, scalar_type: &str) {
+    let foreign_keys: Vec<String> = node
+        .keys()
+        .filter(|key| {
+            is_any_ollama_type_specific_keyword(key)
+                && !ollama_keyword_belongs_to_type(key, scalar_type)
+        })
+        .cloned()
+        .collect();
+    for key in foreign_keys {
+        node.remove(&key);
+    }
+}
+
+fn extract_all_ollama_type_specific_keywords(
+    node: &mut Map<String, Value>,
+) -> Vec<(String, Value)> {
+    let matching_keys: Vec<String> = node
+        .keys()
+        .filter(|key| is_any_ollama_type_specific_keyword(key))
         .cloned()
         .collect();
     let mut extracted = Vec::with_capacity(matching_keys.len());

@@ -189,25 +189,32 @@ impl CompressionLimits {
         max_input_bytes: usize,
         max_output_bytes: usize,
     ) -> Result<Self, RequestCompressionError> {
-        if max_input_bytes == 0 || max_input_bytes > HARD_MAX_INPUT_BYTES {
-            return Err(RequestCompressionError::InvalidLimit {
-                field: "max_input_bytes",
-                requested: max_input_bytes,
-                hard_max: HARD_MAX_INPUT_BYTES,
-            });
-        }
-        if max_output_bytes == 0 || max_output_bytes > HARD_MAX_OUTPUT_BYTES {
-            return Err(RequestCompressionError::InvalidLimit {
-                field: "max_output_bytes",
-                requested: max_output_bytes,
-                hard_max: HARD_MAX_OUTPUT_BYTES,
-            });
-        }
-        Ok(Self {
+        let limits = Self {
             min_body_bytes,
             max_input_bytes,
             max_output_bytes,
-        })
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
+    /// Re-validate limit fields against compile-time hard caps (`CS-37`).
+    pub fn validate(self) -> Result<(), RequestCompressionError> {
+        if self.max_input_bytes == 0 || self.max_input_bytes > HARD_MAX_INPUT_BYTES {
+            return Err(RequestCompressionError::InvalidLimit {
+                field: "max_input_bytes",
+                requested: self.max_input_bytes,
+                hard_max: HARD_MAX_INPUT_BYTES,
+            });
+        }
+        if self.max_output_bytes == 0 || self.max_output_bytes > HARD_MAX_OUTPUT_BYTES {
+            return Err(RequestCompressionError::InvalidLimit {
+                field: "max_output_bytes",
+                requested: self.max_output_bytes,
+                hard_max: HARD_MAX_OUTPUT_BYTES,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -250,20 +257,7 @@ pub fn compress_request_body_with_limits(
     codec: CompressionCodec,
     limits: CompressionLimits,
 ) -> Result<CompressedRequestBody, RequestCompressionError> {
-    if limits.max_input_bytes == 0 || limits.max_input_bytes > HARD_MAX_INPUT_BYTES {
-        return Err(RequestCompressionError::InvalidLimit {
-            field: "max_input_bytes",
-            requested: limits.max_input_bytes,
-            hard_max: HARD_MAX_INPUT_BYTES,
-        });
-    }
-    if limits.max_output_bytes == 0 || limits.max_output_bytes > HARD_MAX_OUTPUT_BYTES {
-        return Err(RequestCompressionError::InvalidLimit {
-            field: "max_output_bytes",
-            requested: limits.max_output_bytes,
-            hard_max: HARD_MAX_OUTPUT_BYTES,
-        });
-    }
+    limits.validate()?;
     if body.len() > limits.max_input_bytes {
         return Err(RequestCompressionError::InputTooLarge {
             max_bytes: limits.max_input_bytes,
@@ -320,6 +314,7 @@ pub fn maybe_compress_request_body(
     codec: CompressionCodec,
     limits: CompressionLimits,
 ) -> Result<Option<CompressedRequestBody>, RequestCompressionError> {
+    limits.validate()?;
     if body.len() > limits.max_input_bytes {
         return Err(RequestCompressionError::InputTooLarge {
             max_bytes: limits.max_input_bytes,
@@ -732,6 +727,35 @@ mod tests {
         assert!(CompressionLimits::new(0, 0, 128).is_err());
         assert!(CompressionLimits::new(0, HARD_MAX_INPUT_BYTES + 1, 128).is_err());
         assert!(CompressionLimits::new(0, 128, HARD_MAX_OUTPUT_BYTES + 1).is_err());
+
+        // Struct-constructed invalid limits must be rejected upfront even for small bodies
+        // below `min_body_bytes`.
+        let invalid_zero_output = CompressionLimits {
+            min_body_bytes: 1_024,
+            max_input_bytes: 2_048,
+            max_output_bytes: 0,
+        };
+        assert_eq!(
+            maybe_compress_request_body(b"tiny", CompressionCodec::Gzip, invalid_zero_output),
+            Err(RequestCompressionError::InvalidLimit {
+                field: "max_output_bytes",
+                requested: 0,
+                hard_max: HARD_MAX_OUTPUT_BYTES,
+            })
+        );
+        let over_hard_cap_input = CompressionLimits {
+            min_body_bytes: HARD_MAX_INPUT_BYTES + 10,
+            max_input_bytes: HARD_MAX_INPUT_BYTES + 1,
+            max_output_bytes: 1_024,
+        };
+        assert_eq!(
+            maybe_compress_request_body(b"tiny", CompressionCodec::Zstd, over_hard_cap_input),
+            Err(RequestCompressionError::InvalidLimit {
+                field: "max_input_bytes",
+                requested: HARD_MAX_INPUT_BYTES + 1,
+                hard_max: HARD_MAX_INPUT_BYTES,
+            })
+        );
     }
 
     #[test]

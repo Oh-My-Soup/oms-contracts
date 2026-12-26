@@ -92,19 +92,31 @@ fn sanitize_strict_node(
 
     if let Some(Value::Array(all_of_items)) = node.get("allOf") {
         if let [Value::Object(sole)] = all_of_items.as_slice() {
-            let mut merged = node.clone();
-            merged.remove("allOf");
-            for (key, value) in sole {
-                merged.insert(key.clone(), value.clone());
+            let mut merged = sole.clone();
+            for (key, value) in node {
+                if key != "allOf" {
+                    merged.insert(key.clone(), value.clone());
+                }
             }
             return sanitize_strict_node(&merged, next_depth, limits, budget);
         }
     }
 
     if let Some(Value::Array(type_items)) = node.get("type") {
-        let type_variants: Vec<&str> = type_items.iter().filter_map(Value::as_str).collect();
         let mut without_type = node.clone();
         without_type.remove("type");
+        let had_nullable = without_type.remove("nullable") == Some(Value::Bool(true));
+        let mut type_variants: Vec<&str> = Vec::new();
+        for entry in type_items {
+            if let Some(type_name) = entry.as_str() {
+                if !type_variants.contains(&type_name) {
+                    type_variants.push(type_name);
+                }
+            }
+        }
+        if had_nullable && !type_variants.contains(&"null") {
+            type_variants.push("null");
+        }
         let mut sanitized_base = sanitize_strict_node(&without_type, next_depth, limits, budget)?;
         if type_variants.is_empty() {
             return Ok(sanitized_base);
@@ -211,25 +223,20 @@ fn sanitize_strict_node(
             }
         }
 
-        if key == "description" {
-            if let (Some(description_text), Some(default_val)) =
-                (value.as_str(), node.get("default"))
-            {
-                let formatted = match default_val.as_str() {
-                    Some(text) => text.to_owned(),
-                    None => default_val.to_string(),
-                };
-                let updated = if description_text.contains("(default:") {
-                    description_text.to_owned()
-                } else {
-                    format!("{description_text} (default: {formatted})")
-                };
-                sanitized.insert("description".to_owned(), Value::String(updated));
-                continue;
-            }
-        }
-
         sanitized.insert(key.clone(), value.clone());
+    }
+
+    if let Some(default_val) = node.get("default") {
+        let formatted = match default_val.as_str() {
+            Some(text) => text.to_owned(),
+            None => default_val.to_string(),
+        };
+        let updated = match sanitized.get("description").and_then(Value::as_str) {
+            Some(existing) if existing.contains("(default:") => existing.to_owned(),
+            Some(existing) if !existing.is_empty() => format!("{existing} (default: {formatted})"),
+            _ => format!("(default: {formatted})"),
+        };
+        sanitized.insert("description".to_owned(), Value::String(updated));
     }
 
     if let Some(const_val) = node.get("const") {
@@ -265,16 +272,7 @@ fn sanitize_strict_node(
     }
 
     if node.get("nullable") == Some(&Value::Bool(true)) {
-        let description = sanitized.remove("description");
-        let mut wrapper = Map::new();
-        wrapper.insert(
-            "anyOf".to_owned(),
-            Value::Array(vec![Value::Object(sanitized), json!({ "type": "null" })]),
-        );
-        if let Some(desc) = description {
-            wrapper.insert("description".to_owned(), desc);
-        }
-        return Ok(wrapper);
+        return Ok(make_map_nullable(sanitized));
     }
 
     Ok(sanitized)
@@ -352,87 +350,80 @@ fn enforce_strict_node(
         result.insert("required".to_owned(), Value::Array(all_required));
     }
 
+    if result.contains_key("oneOf") {
+        return Err(SchemaAdaptError::UnrepresentableStrictNode {
+            path: path.to_owned(),
+            reason: "`oneOf` is not supported in OpenAI strict mode".to_owned(),
+        });
+    }
+    if result.contains_key("allOf") {
+        return Err(SchemaAdaptError::UnrepresentableStrictNode {
+            path: path.to_owned(),
+            reason: "multi-element or empty `allOf` is not supported in OpenAI strict mode"
+                .to_owned(),
+        });
+    }
+    if result.contains_key("prefixItems") {
+        return Err(SchemaAdaptError::UnrepresentableStrictNode {
+            path: path.to_owned(),
+            reason: "`prefixItems` tuple schemas are not supported in OpenAI strict mode"
+                .to_owned(),
+        });
+    }
+
+    if result.get("type").and_then(Value::as_str) == Some("array")
+        && !result.get("items").is_some_and(Value::is_object)
+    {
+        return Err(SchemaAdaptError::UnrepresentableStrictNode {
+            path: path.to_owned(),
+            reason: "`type: \"array\"` must declare an object `items` schema in OpenAI strict mode"
+                .to_owned(),
+        });
+    }
+
     if let Some(items_val) = result.get("items").cloned() {
-        let enforced_items = match items_val {
-            Value::Object(item_obj) => Value::Object(enforce_strict_node(
-                &item_obj,
-                &format!("{path}.items"),
-                next_depth,
-                limits,
-                budget,
-            )?),
-            Value::Array(tuple_items) => {
-                let mut out = Vec::with_capacity(tuple_items.len());
-                for (index, entry) in tuple_items.iter().enumerate() {
-                    let entry_path = format!("{path}.items[{index}]");
-                    let Some(entry_obj) = entry.as_object() else {
-                        return Err(SchemaAdaptError::UnrepresentableStrictNode {
-                            path: entry_path,
-                            reason: "tuple item schema must be a JSON object".to_owned(),
-                        });
-                    };
-                    out.push(Value::Object(enforce_strict_node(
-                        entry_obj,
-                        &entry_path,
-                        next_depth,
-                        limits,
-                        budget,
-                    )?));
-                }
-                Value::Array(out)
-            }
-            _ => {
-                return Err(SchemaAdaptError::UnrepresentableStrictNode {
-                    path: format!("{path}.items"),
-                    reason: "`items` must be a schema object or array of schema objects".to_owned(),
-                });
-            }
+        let Value::Object(item_obj) = items_val else {
+            return Err(SchemaAdaptError::UnrepresentableStrictNode {
+                path: format!("{path}.items"),
+                reason: "tuple or non-object `items` is not supported in OpenAI strict mode"
+                    .to_owned(),
+            });
         };
+        let enforced_items = Value::Object(enforce_strict_node(
+            &item_obj,
+            &format!("{path}.items"),
+            next_depth,
+            limits,
+            budget,
+        )?);
         result.insert("items".to_owned(), enforced_items);
     }
 
-    if let Some(Value::Array(prefix_items)) = result.get("prefixItems").cloned() {
-        let mut out = Vec::with_capacity(prefix_items.len());
-        for (index, entry) in prefix_items.iter().enumerate() {
-            let entry_path = format!("{path}.prefixItems[{index}]");
-            let Some(entry_obj) = entry.as_object() else {
+    if let Some(Value::Array(branches)) = result.get("anyOf").cloned() {
+        if branches.is_empty() {
+            return Err(SchemaAdaptError::UnrepresentableStrictNode {
+                path: format!("{path}.anyOf"),
+                reason: "empty `anyOf` is not representable in OpenAI strict mode".to_owned(),
+            });
+        }
+        let mut out = Vec::with_capacity(branches.len());
+        for (index, branch) in branches.iter().enumerate() {
+            let branch_path = format!("{path}.anyOf[{index}]");
+            let Some(branch_obj) = branch.as_object() else {
                 return Err(SchemaAdaptError::UnrepresentableStrictNode {
-                    path: entry_path,
-                    reason: "prefixItems entry must be a JSON object".to_owned(),
+                    path: branch_path,
+                    reason: "combinator branch must be a JSON object".to_owned(),
                 });
             };
             out.push(Value::Object(enforce_strict_node(
-                entry_obj,
-                &entry_path,
+                branch_obj,
+                &branch_path,
                 next_depth,
                 limits,
                 budget,
             )?));
         }
-        result.insert("prefixItems".to_owned(), Value::Array(out));
-    }
-
-    for combiner in COMBINATOR_KEYS {
-        if let Some(Value::Array(branches)) = result.get(*combiner).cloned() {
-            let mut out = Vec::with_capacity(branches.len());
-            for (index, branch) in branches.iter().enumerate() {
-                let branch_path = format!("{path}.{combiner}[{index}]");
-                let Some(branch_obj) = branch.as_object() else {
-                    return Err(SchemaAdaptError::UnrepresentableStrictNode {
-                        path: branch_path,
-                        reason: "combinator branch must be a JSON object".to_owned(),
-                    });
-                };
-                out.push(Value::Object(enforce_strict_node(
-                    branch_obj,
-                    &branch_path,
-                    next_depth,
-                    limits,
-                    budget,
-                )?));
-            }
-            result.insert((*combiner).to_owned(), Value::Array(out));
-        }
+        result.insert("anyOf".to_owned(), Value::Array(out));
     }
 
     if let Some(Value::Array(any_of)) = result.get("anyOf").cloned() {
@@ -464,13 +455,14 @@ fn enforce_strict_node(
         }
     }
 
-    let has_combinator = COMBINATOR_KEYS
-        .iter()
-        .any(|key| result.get(*key).is_some_and(Value::is_array));
-    if !result.contains_key("type") && !has_combinator {
+    let has_any_of = result
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if !result.contains_key("type") && !has_any_of {
         return Err(SchemaAdaptError::UnrepresentableStrictNode {
             path: path.to_owned(),
-            reason: "schema node has no `type` or combinator (`anyOf`/`oneOf`/`allOf`)".to_owned(),
+            reason: "schema node has no `type` or non-empty `anyOf`".to_owned(),
         });
     }
 
@@ -478,21 +470,28 @@ fn enforce_strict_node(
 }
 
 fn make_property_nullable(processed: Value) -> Value {
-    let Value::Object(mut prop_map) = processed else {
-        return json!({ "anyOf": [processed, { "type": "null" }] });
-    };
+    match processed {
+        Value::Object(prop_map) => Value::Object(make_map_nullable(prop_map)),
+        other => json!({ "anyOf": [other, { "type": "null" }] }),
+    }
+}
+
+fn make_map_nullable(mut prop_map: Map<String, Value>) -> Map<String, Value> {
+    if prop_map.get("type").and_then(Value::as_str) == Some("null") {
+        return prop_map;
+    }
 
     if let Some(Value::Array(branches)) = prop_map.get("anyOf") {
         if branches.iter().any(|branch| {
             branch.as_object().and_then(|obj| obj.get("type")) == Some(&json!("null"))
         }) {
-            return Value::Object(prop_map);
+            return prop_map;
         }
         if is_pure_any_of_map(&prop_map) {
             if let Some(Value::Array(mut owned_branches)) = prop_map.remove("anyOf") {
                 owned_branches.push(json!({ "type": "null" }));
                 prop_map.insert("anyOf".to_owned(), Value::Array(owned_branches));
-                return Value::Object(prop_map);
+                return prop_map;
             }
         }
     }
@@ -506,7 +505,7 @@ fn make_property_nullable(processed: Value) -> Value {
     if let Some(desc) = description {
         wrapper.insert("description".to_owned(), desc);
     }
-    Value::Object(wrapper)
+    wrapper
 }
 
 fn is_pure_any_of_node(value: &Value) -> bool {
