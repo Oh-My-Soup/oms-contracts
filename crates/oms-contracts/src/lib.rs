@@ -15,6 +15,7 @@
 
 pub mod authority;
 pub mod authority_notice;
+pub mod elicitation;
 pub mod error;
 pub mod frontend;
 pub mod ids;
@@ -22,6 +23,7 @@ pub mod manifest;
 pub mod memory;
 pub mod model;
 pub mod session_note;
+pub mod snapcompact;
 pub mod tool;
 pub mod turn;
 pub mod versions;
@@ -29,6 +31,7 @@ pub mod wit;
 
 pub use authority::*;
 pub use authority_notice::*;
+pub use elicitation::*;
 pub use error::ContractError;
 pub use frontend::*;
 pub use ids::*;
@@ -36,6 +39,7 @@ pub use manifest::*;
 pub use memory::*;
 pub use model::*;
 pub use session_note::*;
+pub use snapcompact::*;
 pub use tool::*;
 pub use turn::*;
 pub use versions::*;

@@ -22,6 +22,7 @@ oms-sdk = { path = "crates/oms-sdk", version = "0.1.0" }
 
 async-trait = "0.1"
 bytes = "1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 prost = "0.14"
 prost-build = "0.14"
 protoc-bin-vendored = "3"
@@ -41,6 +42,7 @@ tokio = { version = "1", features = [
     "time",
 ] }
 toml = "0.8"
+zstd = { version = "0.14", default-features = false }
 
 [workspace.lints.rust]
 unreachable_pub = "warn"

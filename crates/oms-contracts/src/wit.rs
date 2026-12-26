@@ -58,3 +58,36 @@ pub const MAX_MODEL_PRESET_NAME_LEN: usize = 64;
 
 /// Maximum byte length of a model identifier string in a [`crate::ModelPreset`].
 pub const MAX_MODEL_ID_LEN: usize = 256;
+
+/// Maximum total number of fields permitted across an [`crate::ElicitationSchema`] tree.
+pub const MAX_ELICITATION_FIELDS: usize = 64;
+
+/// Maximum nesting depth permitted in an [`crate::ElicitationSchema`] or response value tree.
+pub const MAX_ELICITATION_SCHEMA_DEPTH: usize = 4;
+
+/// Maximum number of selectable choices permitted on a single [`crate::ElicitationField`].
+pub const MAX_ELICITATION_CHOICES: usize = 128;
+
+/// Maximum byte length of an [`crate::ElicitationRequestDto`] prompt message.
+pub const MAX_ELICITATION_MESSAGE_BYTES: usize = 16 * 1024;
+
+/// Maximum byte length of a field label, title, description, or choice text in an elicitation.
+pub const MAX_ELICITATION_FIELD_TEXT_BYTES: usize = 1_024;
+
+/// Maximum byte length of a single submitted string value in an [`crate::ElicitationResponseDto`].
+pub const MAX_ELICITATION_RESPONSE_VALUE_BYTES: usize = 16 * 1024;
+
+/// Minimum rendered edge length in pixels for a [`crate::SnapcompactGeometryDto`] frame.
+pub const MIN_SNAPCOMPACT_FRAME_EDGE_PX: u32 = 64;
+
+/// Maximum rendered edge length in pixels for a [`crate::SnapcompactGeometryDto`] frame.
+pub const MAX_SNAPCOMPACT_FRAME_EDGE_PX: u32 = 2_576;
+
+/// Maximum column count permitted on a [`crate::SnapcompactGeometryDto`] layout.
+pub const MAX_SNAPCOMPACT_COLUMNS: u8 = 2;
+
+/// Maximum line repetition factor permitted on a [`crate::SnapcompactGeometryDto`] layout.
+pub const MAX_SNAPCOMPACT_LINE_REPEAT: u8 = 4;
+
+/// Maximum number of frames tracked in a single snapcompact archive.
+pub const MAX_SNAPCOMPACT_FRAMES_PER_ARCHIVE: usize = 64;
