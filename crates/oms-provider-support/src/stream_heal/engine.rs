@@ -59,6 +59,12 @@ impl FixedVisibleToken {
             Self::HarmonyStandalone => config.strip_harmony_tokens,
         }
     }
+
+    /// Models leak reasoning before their answer. Later in the message the same tag is text that
+    /// the user asked for, such as a prompt template.
+    const fn is_only_markup_at_message_start(self) -> bool {
+        matches!(self, Self::ThinkingOpen(_) | Self::StrayThinkingClose)
+    }
 }
 
 const FIXED_VISIBLE_TOKENS: &[(&str, FixedVisibleToken)] = &[
@@ -114,6 +120,7 @@ impl StreamMarkupHealer {
         out.text_delta.push_str(text);
         self.line_indent = advance_line_indent(text, self.line_indent);
         self.escaped = trailing_odd_backslashes(text, self.escaped);
+        self.saw_visible_text = self.saw_visible_text || !text.trim().is_empty();
     }
 
     fn emit_thinking(&mut self, text: &str, out: &mut StreamHealChunk) {
@@ -129,6 +136,11 @@ impl StreamMarkupHealer {
             HarmonyHeaderOrigin::Start => self.emit_visible(HARMONY_START, out),
             HarmonyHeaderOrigin::Channel => self.emit_visible(HARMONY_CHANNEL, out),
         }
+    }
+
+    const fn is_active_token(&self, token: FixedVisibleToken) -> bool {
+        token.is_enabled(self.config)
+            && !(self.saw_visible_text && token.is_only_markup_at_message_start())
     }
 
     pub(super) fn consume(&mut self, final_eof: bool, out: &mut StreamHealChunk) {
@@ -240,7 +252,8 @@ impl StreamMarkupHealer {
         }
 
         let at_fence_indent = self.line_indent.is_some_and(|indent| indent <= 3);
-        if self.config.heal_thinking_blocks && run == 3 && at_fence_indent {
+        if self.config.heal_thinking_blocks && !self.saw_visible_text && run == 3 && at_fence_indent
+        {
             if self.buf.starts_with(FENCED_THINKING_OPEN_CRLF) {
                 self.buf.drain(..FENCED_THINKING_OPEN_CRLF.len());
                 self.state = HealerState::InFencedThinking(FencedThinkingState::new());
@@ -302,7 +315,7 @@ impl StreamMarkupHealer {
     }
 
     fn handle_visible_angle(&mut self, final_eof: bool, out: &mut StreamHealChunk) -> bool {
-        if let Some((token_len, kind)) = match_fixed_visible_token(&self.buf, self.config) {
+        if let Some((token_len, kind)) = self.match_fixed_visible_token() {
             self.buf.drain(..token_len);
             match kind {
                 FixedVisibleToken::ThinkingOpen(tag_kind) => {
@@ -373,6 +386,15 @@ impl StreamMarkupHealer {
         !self.buf.is_empty()
     }
 
+    fn match_fixed_visible_token(&self) -> Option<(usize, FixedVisibleToken)> {
+        for &(token, kind) in FIXED_VISIBLE_TOKENS {
+            if self.is_active_token(kind) && self.buf.starts_with(token) {
+                return Some((token.len(), kind));
+            }
+        }
+        None
+    }
+
     fn is_enabled_fixed_prefix(&self, candidate: &str) -> bool {
         if candidate.is_empty() {
             return false;
@@ -381,7 +403,7 @@ impl StreamMarkupHealer {
             if candidate.len() >= token.len() || !token.starts_with(candidate) {
                 continue;
             }
-            if kind.is_enabled(self.config) {
+            if self.is_active_token(kind) {
                 return true;
             }
         }
@@ -809,18 +831,6 @@ fn find_visible_boundary(
             } else {
                 line_indent = None;
             }
-        }
-    }
-    None
-}
-
-fn match_fixed_visible_token(
-    buf: &str,
-    config: StreamHealConfig,
-) -> Option<(usize, FixedVisibleToken)> {
-    for &(token, kind) in FIXED_VISIBLE_TOKENS {
-        if kind.is_enabled(config) && buf.starts_with(token) {
-            return Some((token.len(), kind));
         }
     }
     None

@@ -9,6 +9,8 @@
 //! - Routes leaked reasoning sections (`<think>`, `<thinking>`, `<scratchpad>`,
 //!   ```` ```thinking ````, `<|channel>thought`, Harmony `analysis`) cleanly into thinking deltas
 //!   and optional [`ThinkingCallback`]s rather than visible assistant text.
+//! - Treats thinking tags as markup only at the start of a message, before any visible text. Later
+//!   tags belong to the answer and stay unchanged.
 //! - Preserves valid user-facing Markdown fenced code blocks (```` ``` ```` and `~~~`) and inline
 //!   code spans verbatim so legitimate discussions of markup tags are never corrupted.
 //! - Maintains a strictly bounded holdback buffer (`<= MAX_HOLDBACK_BYTES`, `CS-37`) with exact
@@ -61,12 +63,13 @@ pub enum DsmlHealMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamHealConfig {
     /// Route leaked reasoning blocks (`<think>`, `<thinking>`, `<scratchpad>`,
-    /// ```` ```thinking ````, `<|channel>thought`, Harmony `analysis`) into thinking output.
+    /// ```` ```thinking ````, `<|channel>thought`) at the start of a message and Harmony
+    /// `analysis` messages into thinking output.
     pub heal_thinking_blocks: bool,
     /// Strip leaked Harmony control tokens and headers (`<|start|>assistant`, `<|end|>`, etc.).
     pub strip_harmony_tokens: bool,
     /// Strip stray closing reasoning tags (`</think>`, `</thinking>`, `</scratchpad>`,
-    /// `<channel|>`) when no matching reasoning block is open.
+    /// `<channel|>`) at the start of a message when no matching reasoning block is open.
     pub strip_stray_thinking_closers: bool,
     /// Policy for leaked `DeepSeek` `DSML` and chat-template tokens.
     pub dsml_mode: DsmlHealMode,
@@ -197,6 +200,8 @@ pub struct StreamMarkupHealer {
     buf: String,
     line_indent: Option<usize>,
     escaped: bool,
+    /// Whether this message already has visible text, so that thinking tags no longer count.
+    saw_visible_text: bool,
     stripped_token_count: usize,
     utf8_pending: [u8; 4],
     utf8_pending_len: usize,
@@ -240,6 +245,7 @@ impl StreamMarkupHealer {
             buf: String::new(),
             line_indent: Some(0),
             escaped: false,
+            saw_visible_text: false,
             stripped_token_count: 0,
             utf8_pending: [0; 4],
             utf8_pending_len: 0,
@@ -282,6 +288,7 @@ impl StreamMarkupHealer {
         self.buf.clear();
         self.line_indent = Some(0);
         self.escaped = false;
+        self.saw_visible_text = false;
         self.stripped_token_count = 0;
         self.utf8_pending = [0; 4];
         self.utf8_pending_len = 0;

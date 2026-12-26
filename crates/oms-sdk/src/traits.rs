@@ -606,17 +606,14 @@ pub trait HttpCredentialBroker: Send + Sync {
     /// transport connects strictly to those addresses without performing an unguarded OS DNS
     /// lookup (preventing DNS-rebinding SSRF, `CS-34`).
     ///
-    /// When `pinned_addrs` is empty, delegates to [`Self::execute_http`]. Otherwise the default
-    /// implementation fails closed with [`SdkError::CapabilityDenied`] so brokers that cannot
-    /// enforce socket-address pinning never silently fall back to unpinned OS DNS resolution.
+    /// The default implementation always fails closed with [`SdkError::CapabilityDenied`], also for
+    /// an empty address list, so brokers that cannot enforce socket-address pinning never silently
+    /// fall back to unpinned OS DNS resolution.
     async fn execute_http_pinned(
         &self,
-        req: HttpBrokerRequest,
-        pinned_addrs: &[std::net::SocketAddr],
+        _req: HttpBrokerRequest,
+        _pinned_addrs: &[std::net::SocketAddr],
     ) -> Result<HttpBrokerResponse, SdkError> {
-        if pinned_addrs.is_empty() {
-            return self.execute_http(req).await;
-        }
         Err(SdkError::CapabilityDenied(
             "execute_http_pinned is not supported by this HttpCredentialBroker".into(),
         ))
@@ -852,8 +849,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_http_broker_execute_http_pinned_delegates_when_empty_and_fails_closed_when_pinned()
-     {
+    async fn default_http_broker_execute_http_pinned_never_sends_an_unpinned_request() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use oms_contracts::RedirectPolicy;
@@ -899,14 +895,12 @@ mod tests {
         };
 
         let pinned: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
-        assert!(matches!(
-            broker.execute_http_pinned(req.clone(), &[pinned]).await,
-            Err(SdkError::CapabilityDenied(_))
-        ));
+        for addrs in [&[pinned][..], &[]] {
+            assert!(matches!(
+                broker.execute_http_pinned(req.clone(), addrs).await,
+                Err(SdkError::CapabilityDenied(_))
+            ));
+        }
         assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
-
-        let reply = broker.execute_http_pinned(req, &[]).await.unwrap();
-        assert_eq!(reply.status, 200);
-        assert_eq!(broker.calls.load(Ordering::SeqCst), 1);
     }
 }

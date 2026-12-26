@@ -115,18 +115,34 @@ fn dsml_envelopes_and_orphan_tags_strip_identically_across_one_byte_utf8_splits(
 
 #[test]
 fn stray_thinking_closers_and_matched_wrappers_route_cleanly() {
-    let sample = "Prefilled thoughts</think>Visible 1 <thinking>Deep\nreasoning</thinking>Visible 2</thinking> <scratchpad>Scratch</scratchpad>Visible 3 <|channel>thought\nGemma thought<channel|>Visible 4";
+    let sample = "</think><thinking>Deep\nreasoning</thinking> <scratchpad>Scratch</scratchpad>\n<|channel>thought\nGemma thought<channel|>Visible";
     let whole = heal_stream_text(sample);
     assert_eq!(whole.thinking_delta, "Deep\nreasoningScratchGemma thought");
-    assert_eq!(
-        whole.text_delta,
-        "Prefilled thoughtsVisible 1 Visible 2 Visible 3 Visible 4"
-    );
+    assert_eq!(whole.text_delta, " \nVisible");
     assert!(whole.saw_stray_thinking_close);
 
     for step in [1, 2, 5, 11] {
         assert_eq!(heal_by_raw_bytes(sample, step), whole, "step {step}");
     }
+}
+
+#[test]
+fn thinking_tags_after_visible_text_belong_to_the_answer() {
+    for sample in [
+        "Wrap it in <thinking> tags, then answer.",
+        "Use <think>your plan</think> or <scratchpad>notes</scratchpad>.",
+        "Close the block with </thinking> before the answer.",
+        "Template:\n```thinking\nplan\n```\nEnd.",
+    ] {
+        let whole = heal_stream_text(sample);
+        assert_eq!(whole.thinking_delta, "", "{sample:?}");
+        assert_eq!(whole.text_delta, sample, "{sample:?}");
+        assert_eq!(heal_by_raw_bytes(sample, 1), whole, "{sample:?}");
+    }
+
+    let leaked = heal_stream_text("\n<think>plan</think>Write <think> first.");
+    assert_eq!(leaked.thinking_delta, "plan");
+    assert_eq!(leaked.text_delta, "\nWrite <think> first.");
 }
 
 #[test]
@@ -149,7 +165,7 @@ fn fenced_thinking_preserves_nested_code_blocks_while_visible_code_preserves_mar
     let whole = heal_stream_text(sample);
     assert_eq!(
         whole.thinking_delta,
-        "Plan:\n```rs\nfn main() {}\n```\nThen decide.\nsecond thought"
+        "Plan:\n```rs\nfn main() {}\n```\nThen decide.\n"
     );
     assert_eq!(
         whole.text_delta,
@@ -160,7 +176,7 @@ fn fenced_thinking_preserves_nested_code_blocks_while_visible_code_preserves_mar
             "let dsml = \"<｜DSML｜tool_calls></｜DSML｜tool_calls>\";\n",
             "let think = \"</think>\";\n",
             "```\n",
-            "After code done."
+            "After code <think>second thought</think>done."
         )
     );
 
@@ -191,8 +207,8 @@ fn eof_flush_preserves_partial_tags_and_closes_unterminated_thinking_equivalentl
             "",
         ),
         (
-            "Escaped \\`not code\\` <think>ok</think>end",
-            "ok",
+            "Escaped \\`not code\\` <|end|>end",
+            "",
             "Escaped \\`not code\\` end",
         ),
         ("Prefix <|start|>apple", "", "Prefix apple"),
@@ -264,6 +280,14 @@ fn harmony_escape_and_leak_detection_helpers_enforce_surface_and_fence_rules() {
         ),
         None
     );
+    assert_eq!(
+        detect_harmony_leak(
+            "Messages open with `<|start|>` and close with ``<|end|>``, for example `analysis to=functions.edit`.",
+            HarmonySurface::AssistantText,
+            None
+        ),
+        None
+    );
     let trailing_hit = detect_harmony_leak(
         contaminated,
         HarmonySurface::ToolArg,
@@ -294,6 +318,21 @@ fn dsml_standalone_strippers_clean_unquoted_leaks_and_argument_tails_while_keepi
         strip_dsml_argument_leak("grep '<｜DSML｜invoke>' file.txt"),
         None
     );
+    assert_eq!(
+        strip_dsml_argument_leak("ls</｜DSML｜parameter>\n</｜DSML｜invoke> <｜tool▁call▁end｜>\n"),
+        Some("ls")
+    );
+    for file_content in [
+        "A call starts with <|DSML|invoke> and has parameters.\nLast line.",
+        "The prefix <|DSML| marks a tag.",
+        "<|DSML|invoke>\nbody\n</|DSML|invoke>\n",
+    ] {
+        assert_eq!(
+            strip_dsml_argument_leak(file_content),
+            None,
+            "{file_content:?}"
+        );
+    }
 }
 
 #[test]
@@ -334,7 +373,7 @@ fn tilde_fences_and_unclosed_inline_backticks_preserve_markdown_and_resume_heali
         "let token = \"<|start|>assistant<|end|>\";\n",
         "~~~\n",
         "Unclosed `backtick on paragraph one.\n\n",
-        "Paragraph two <think>recovered thought</think>clean prose."
+        "Paragraph two <|channel|>analysis<|message|>recovered thought<|end|>clean prose."
     );
     let whole = heal_stream_text(sample);
     assert_eq!(whole.thinking_delta, "recovered thought");
@@ -709,7 +748,7 @@ fn harmony_leak_detector_handles_tool_arg_control_tokens_multiple_markers_and_ne
 
 #[test]
 fn single_line_triple_backtick_inline_code_at_line_start_resumes_healing() {
-    let same_line = "```<think>literal</think>``` <think>real</think>visible";
+    let same_line = "```<think>literal</think>``` <|channel|>analysis<|message|>real<|end|>visible";
     let whole_same = heal_stream_text(same_line);
     assert_eq!(whole_same.thinking_delta, "real");
     assert_eq!(
@@ -740,7 +779,8 @@ fn single_line_triple_backtick_inline_code_at_line_start_resumes_healing() {
         );
     }
 
-    let four_ticks = "````a `b` <think>lit</think>````\n<think>healed</think>done";
+    let four_ticks =
+        "````a `b` <think>lit</think>````\n<|channel|>analysis<|message|>healed<|end|>done";
     let whole_four = heal_stream_text(four_ticks);
     assert_eq!(whole_four.thinking_delta, "healed");
     assert_eq!(
@@ -974,8 +1014,8 @@ fn unclosed_dsml_envelope_terminates_at_blank_line_and_preserves_following_prose
 }
 
 #[test]
-fn escaped_angle_bracket_preserves_literal_thinking_tag_in_visible_text() {
-    let input = "Write \\<think> to open the block. The rest of the answer.";
+fn escaped_angle_bracket_preserves_literal_control_token_in_visible_text() {
+    let input = "Write \\<|end|> to close the message. The rest of the answer.";
     let whole = heal_stream_text(input);
     assert_eq!(whole.thinking_delta, "");
     assert_eq!(whole.text_delta, input);

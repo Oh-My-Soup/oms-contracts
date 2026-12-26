@@ -19,6 +19,10 @@ fn feed_in_char_steps(
     detector.flush()
 }
 
+fn semantic_detector() -> ThinkingLoopDetector {
+    ThinkingLoopDetector::new(ThinkingLoopConfig::new().with_semantic_heuristics(true))
+}
+
 #[test]
 fn exact_suffix_cycle_is_detected_for_short_and_long_runaways() {
     let kiro_cycle = "% shipped. 100% delivered. 100% verified. 100% validated. 100% approved. 100% accepted. 100% merged. 100% deployed. 100% live. 100% operational. 100% successful. 100% excellent. 100% perfect. 100% final. 100% absolute. 100% total. 100% whole. 100% full. 100% entire. 100% complete. 100% done. 100% finished. 100";
@@ -90,7 +94,7 @@ fn near_duplicate_paragraphs_with_changing_titles_trigger_on_eof_flush() {
     paragraphs.push_str("\n\n\n");
     paragraphs.push_str(variants[0]);
 
-    let mut detector = ThinkingLoopDetector::with_defaults();
+    let mut detector = semantic_detector();
     let mut mid_hit = None;
     for chunk in paragraphs.as_bytes().chunks(64) {
         let text = std::str::from_utf8(chunk).unwrap();
@@ -150,7 +154,7 @@ fn progress_lexicon_stall_catches_reworded_filler_and_fixed_anchor_stalls() {
         .unwrap();
     }
 
-    let mut detector = ThinkingLoopDetector::with_defaults();
+    let mut detector = semantic_detector();
     let hit = feed_in_char_steps(&mut detector, &stall, 23).unwrap();
     assert_eq!(
         detector.detection_kind(),
@@ -175,7 +179,7 @@ fn normal_long_reasoning_and_structured_outputs_produce_no_false_positives() {
     ]
     .join("\n\n\n");
 
-    let mut detector = ThinkingLoopDetector::with_defaults();
+    let mut detector = semantic_detector();
     assert_eq!(
         feed_in_char_steps(&mut detector, &distinct_reasoning, 19),
         None
@@ -276,7 +280,7 @@ fn cjk_advancing_plan_does_not_false_positive_while_cjk_filler_loop_is_detected(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut detector = ThinkingLoopDetector::with_defaults();
+    let mut detector = semantic_detector();
     assert_eq!(feed_in_char_steps(&mut detector, &plan, 17), None);
 
     let clauses = [
@@ -358,6 +362,7 @@ fn detector_memory_stays_strictly_bounded_under_large_non_looping_streams() {
         "headers",
     ];
     let config = ThinkingLoopConfig::new()
+        .with_semantic_heuristics(true)
         .with_tail_window_bytes(2_048)
         .with_exact_max_unit_bytes(512);
     let mut detector = ThinkingLoopDetector::new(config);
@@ -381,9 +386,8 @@ fn detector_memory_stays_strictly_bounded_under_large_non_looping_streams() {
 }
 
 #[test]
-fn custom_thresholds_and_exact_only_mode_are_respected() {
-    let exact_only = ThinkingLoopConfig::new().with_semantic_heuristics(false);
-    let mut detector = ThinkingLoopDetector::new(exact_only);
+fn custom_thresholds_and_exact_only_default_are_respected() {
+    let mut detector = ThinkingLoopDetector::with_defaults();
     let variants = [
         "I am now verifying the test module to guarantee there are no compile errors and the code is completely safe.",
         "I am now verifying the test module once more to ensure there are no compile errors and the code stays completely safe.",
@@ -410,7 +414,7 @@ fn custom_thresholds_and_exact_only_mode_are_respected() {
 
 #[test]
 fn punctuation_and_newline_cycles_require_long_floor_while_json_records_are_skipped() {
-    let mut detector = ThinkingLoopDetector::with_defaults();
+    let mut detector = semantic_detector();
     let status_lines = "Still indexing the repository...\n".repeat(12);
     assert_eq!(feed_in_char_steps(&mut detector, &status_lines, 19), None);
 
@@ -443,7 +447,7 @@ fn punctuation_and_newline_cycles_require_long_floor_while_json_records_are_skip
 fn wall_of_text_loop_and_mid_delta_runaway_are_caught_with_bounded_buffers() {
     let repeated_sentence = "I need to double check the safety of this module before calling any tool so nothing breaks in production. ";
     let wall_of_text = repeated_sentence.repeat(40);
-    let mut detector = ThinkingLoopDetector::with_defaults();
+    let mut detector = semantic_detector();
     let hit = detector
         .push(&wall_of_text)
         .or_else(|| detector.flush())
@@ -595,7 +599,7 @@ fn progressing_numeric_proof_loop_trace_and_file_audit_do_not_false_positive() {
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut detector = ThinkingLoopDetector::with_defaults();
+    let mut detector = semantic_detector();
     assert_eq!(
         feed_in_char_steps(&mut detector, &prime_checks, 23),
         None,
@@ -658,7 +662,7 @@ fn repeated_single_token_with_separator_uses_long_threshold_for_hex_and_none_lis
         "The key buffer is initialised as [{}] and is filled by the KDF afterwards.",
         vec!["0x00"; 64].join(", ")
     );
-    let mut detector = ThinkingLoopDetector::with_defaults();
+    let mut detector = semantic_detector();
     assert_eq!(
         feed_in_char_steps(&mut detector, &zero_buf, 17),
         None,

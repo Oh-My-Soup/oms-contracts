@@ -165,10 +165,13 @@ impl Default for ThinkingLoopConfig {
 }
 
 impl ThinkingLoopConfig {
-    /// Calibrated production defaults for streaming thinking-loop detection.
+    /// Calibrated defaults: exact suffix cycles only.
+    ///
+    /// The semantic heuristics can mistake long, careful reasoning for a loop, so callers enable
+    /// them only for model families that are known to stall.
     pub const fn new() -> Self {
         Self {
-            semantic_heuristics: true,
+            semantic_heuristics: false,
             tail_window_bytes: DEFAULT_TAIL_WINDOW_BYTES,
             exact_max_unit_bytes: DEFAULT_EXACT_MAX_UNIT_BYTES,
             exact_check_stride_bytes: DEFAULT_EXACT_CHECK_STRIDE_BYTES,

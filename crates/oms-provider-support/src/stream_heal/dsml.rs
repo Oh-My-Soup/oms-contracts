@@ -380,8 +380,9 @@ pub fn strip_dsml_tool_markup(text: &str) -> Option<String> {
 /// Cut leaked `DSML` markup off the tail of a string tool-call argument value.
 ///
 /// `DeepSeek` sometimes terminates a JSON string argument with `</｜DSML｜parameter>` or
-/// `</｜DSML｜ parameter>` followed by no quote characters. Values that intentionally quote
-/// `DSML` markup carry a quote character after the tag and are left untouched (`None`).
+/// `</｜DSML｜ parameter>`. Only a tail that is nothing but complete tags and whitespace is cut.
+/// A value with other text or a quote character after its first tag is about `DSML` itself, such
+/// as file content, and is left untouched (`None`).
 pub fn strip_dsml_argument_leak(value: &str) -> Option<&str> {
     if !value.contains("DSML") {
         return None;
@@ -393,13 +394,33 @@ pub fn strip_dsml_argument_leak(value: &str) -> Option<&str> {
         let tag_start = pos.saturating_add(rel);
         let at_tag = value.get(tag_start..)?;
         if starts_with_dsml_tag_prefix(at_tag) {
-            let tail = value.get(tag_start..)?;
-            if tail.contains(['"', '\'', '`']) {
+            if at_tag.contains(['"', '\'', '`']) || !is_only_markup(at_tag) {
                 return None;
             }
             return value.get(..tag_start);
         }
         pos = tag_start.saturating_add(1);
+    }
+    None
+}
+
+fn is_only_markup(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let Some(after_tag) = strip_markup_tag(rest) else {
+            return false;
+        };
+        rest = after_tag.trim_start();
+    }
+    true
+}
+
+fn strip_markup_tag(text: &str) -> Option<&str> {
+    if let DsmlTagMatch::Complete { byte_len, .. } = classify_dsml_tag_at_start(text, true) {
+        return text.get(byte_len..);
+    }
+    if let DeepSeekTokenMatch::Complete(byte_len) = classify_deepseek_template_token(text, true) {
+        return text.get(byte_len..);
     }
     None
 }
@@ -753,7 +774,7 @@ fn find_blank_line(text: &str) -> Option<usize> {
     None
 }
 
-fn find_quoted_code_spans(text: &str) -> Vec<(usize, usize)> {
+pub(super) fn find_quoted_code_spans(text: &str) -> Vec<(usize, usize)> {
     let fence_ranges = compute_fence_ranges(text);
     let mut spans = Vec::with_capacity(fence_ranges.len());
     let mut cursor = 0;

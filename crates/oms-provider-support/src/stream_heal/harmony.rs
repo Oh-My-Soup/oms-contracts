@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::fenced::compute_fence_ranges;
+use super::dsml::find_quoted_code_spans;
 
 /// Canonical Harmony control tokens.
 pub(super) const HARMONY_START: &str = "<|start|>";
@@ -252,11 +252,11 @@ fn escape_harmony_with_replacement(text: &str, open: &str, close: &str) -> Strin
     out
 }
 
-/// Detect Harmony protocol leakage in `text` outside Markdown fenced code blocks.
+/// Detect Harmony protocol leakage in `text` outside Markdown fenced code blocks and inline code.
 ///
 /// Trip rule:
 /// - Any raw Harmony control token (`<|start|>`, `<|end|>`, `<|channel|>`, `<|message|>`,
-///   `<|call|>`, `<|return|>`) outside a code fence sets [`HarmonySignalClass::HarmonyControl`].
+///   `<|call|>`, `<|return|>`) outside code sets [`HarmonySignalClass::HarmonyControl`].
 /// - `to=functions.<name>` requires at least one co-signal (`ChannelWord`, `GlitchToken`,
 ///   `ScriptMismatch`, `BodyCascade`, `FakeResult`, or `TrailingPastParse`).
 /// - [`HarmonySurface::ToolArg`] additionally requires [`HarmonySignalClass::TrailingPastParse`]
@@ -266,7 +266,7 @@ pub fn detect_harmony_leak(
     surface: HarmonySurface,
     parsed_end: Option<usize>,
 ) -> Option<HarmonyLeakDetection> {
-    let fences = compute_fence_ranges(text);
+    let code_spans = find_quoted_code_spans(text);
     let mut signals = Vec::new();
 
     // 1. Scan raw Harmony control tokens.
@@ -284,7 +284,7 @@ pub fn detect_harmony_leak(
             .iter()
             .find(|token| at_pos.starts_with(**token))
         {
-            if !is_inside_ranges(&fences, pos) {
+            if !is_inside_ranges(&code_spans, pos) {
                 let mut classes = vec![HarmonySignalClass::HarmonyControl];
                 if parsed_end.is_some_and(|boundary| pos >= boundary) {
                     classes.push(HarmonySignalClass::TrailingPastParse);
@@ -321,7 +321,7 @@ pub fn detect_harmony_leak(
         let ident_len = match_identifier_len(text.get(after_prefix..).unwrap_or_default());
         if valid_word_boundary && ident_len > 0 {
             let end = after_prefix.saturating_add(ident_len);
-            if !is_inside_ranges(&fences, start) {
+            if !is_inside_ranges(&code_spans, start) {
                 let mut classes = vec![HarmonySignalClass::Marker];
                 let near =
                     slice_utf8_window(text, start.saturating_sub(16), end.saturating_add(16));
