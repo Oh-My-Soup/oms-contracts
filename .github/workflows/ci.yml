@@ -15,4 +15,4 @@ concurrency:
 jobs:
   rust:
     name: Rust
-    uses: Oh-My-Soup/oms-next/.github/workflows/rust.yml@main
+    uses: Oh-My-Soup/oms-next/.github/workflows/rust.yml@feat/revisions-perf-foundation
