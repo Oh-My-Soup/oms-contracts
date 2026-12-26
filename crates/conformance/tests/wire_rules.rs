@@ -1340,3 +1340,147 @@ async fn progress_updates_always_keep_the_host_logical_call_id() {
 
     drop(peer.await.unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_drained_wakes_promptly_under_concurrent_send_and_finish() {
+    let limits = WireLimits {
+        initial_stream_window_bytes: 4096,
+        stream_rx_queue_capacity: 16,
+        ..WireLimits::default()
+    };
+    let deadlines = WireDeadlines {
+        write_deadline: Duration::from_millis(500),
+        ..WireDeadlines::default()
+    };
+    let pair = Pair::connect(limits, deadlines.clone(), deadlines).await;
+
+    let mut invocations = pair.invocations;
+    let plugin_task = tokio::spawn(async move {
+        let mut completed = 0usize;
+        while let Some(invocation) = invocations.recv().await {
+            invocation.send_data(chunk(1)).await.unwrap();
+            invocation.finish(raw_finish(b"ok")).await.unwrap();
+            completed += 1;
+        }
+        completed
+    });
+
+    for _ in 0..150 {
+        let mut call = pair.host.open_invocation(open_tool_list(0)).unwrap();
+        let data = tokio::time::timeout(Duration::from_secs(2), call.next_event())
+            .await
+            .expect("host must receive progress frame without deadline stall");
+        assert!(matches!(data, Some(InvocationEvent::Data(_))));
+        let finish = tokio::time::timeout(Duration::from_secs(2), call.wait_finish())
+            .await
+            .expect("plugin finish() must not lose data_drained wakeup")
+            .unwrap();
+        assert_eq!(finish, raw_finish(b"ok"));
+    }
+
+    assert_eq!(pair.host.close_reason(), None);
+    assert_eq!(pair.plugin.close_reason(), None);
+    drop(pair.host);
+    drop(pair.plugin);
+    let completed = tokio::time::timeout(Duration::from_secs(2), plugin_task)
+        .await
+        .expect("plugin task exits cleanly")
+        .unwrap();
+    assert_eq!(completed, 150);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flow_control_window_and_cancel_waiters_never_lose_concurrent_wakeups() {
+    let limits = WireLimits {
+        initial_stream_window_bytes: 512,
+        stream_rx_queue_capacity: 2,
+        ..WireLimits::default()
+    };
+    let deadlines = WireDeadlines {
+        write_deadline: Duration::from_millis(500),
+        ..WireDeadlines::default()
+    };
+    let mut pair = Pair::connect(limits, deadlines.clone(), deadlines).await;
+
+    // 1. Concurrent window exhaustion + `WindowUpdate` credit return must never stall `send_data`.
+    for _ in 0..60 {
+        let mut call = pair.host.open_invocation(open_tool_list(0)).unwrap();
+        let invocation = pair.invocations.recv().await.unwrap();
+        let ctx = invocation.context_handle();
+
+        // Fill the 2-frame window (2 * 256-byte min charge) so the third `send_data` must wait.
+        ctx.send_data(chunk(1)).await.unwrap();
+        ctx.send_data(chunk(1)).await.unwrap();
+
+        let third_send = tokio::spawn(async move { ctx.send_data(chunk(1)).await });
+        // Drain on the host concurrently so `WindowUpdate` races with `send_data`'s credit check.
+        assert!(matches!(
+            call.next_event().await,
+            Some(InvocationEvent::Data(_))
+        ));
+        assert!(matches!(
+            call.next_event().await,
+            Some(InvocationEvent::Data(_))
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), third_send)
+            .await
+            .expect("send_data must not lose WindowUpdate wakeup")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            call.next_event().await,
+            Some(InvocationEvent::Data(_))
+        ));
+
+        invocation.finish(raw_finish(b"credited")).await.unwrap();
+        assert_eq!(call.wait_finish().await, Ok(raw_finish(b"credited")));
+    }
+
+    // 2. Concurrent `Cancel` must wake both `cancelled()` and blocked `send_data()` promptly.
+    for _ in 0..60 {
+        let call = pair.host.open_invocation(open_tool_list(0)).unwrap();
+        let invocation = pair.invocations.recv().await.unwrap();
+        let ctx = invocation.context_handle();
+
+        ctx.send_data(chunk(1)).await.unwrap();
+        ctx.send_data(chunk(1)).await.unwrap();
+
+        let cancel_ctx = ctx.clone();
+        let send_ctx = ctx.clone();
+        let wait_cancel = tokio::spawn(async move { cancel_ctx.cancelled().await });
+        let blocked_send = tokio::spawn(async move { send_ctx.send_data(chunk(1)).await });
+
+        let cancel_handle = call.cancel_handle();
+        let cancel_req =
+            tokio::spawn(
+                async move { cancel_handle.cancel("concurrent cancel wakeup check").await },
+            );
+
+        tokio::time::timeout(Duration::from_secs(2), wait_cancel)
+            .await
+            .expect("cancelled() must not lose concurrent Cancel wakeup")
+            .unwrap();
+        let send_res = tokio::time::timeout(Duration::from_secs(2), blocked_send)
+            .await
+            .expect("send_data() must not lose concurrent Cancel wakeup")
+            .unwrap();
+        assert!(
+            matches!(send_res, Err(WireError::ConnectionClosed(_))),
+            "expected ConnectionClosed on cancelled send_data, got {send_res:?}"
+        );
+
+        invocation
+            .fail(WireFaultCode::Cancelled, "cancelled")
+            .unwrap();
+        let _ = call.wait_finish().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cancel_req)
+            .await
+            .expect("cancel request resolves cleanly")
+            .unwrap()
+            .unwrap();
+    }
+
+    pair.assert_open();
+    pair.assert_serves_calls().await;
+}

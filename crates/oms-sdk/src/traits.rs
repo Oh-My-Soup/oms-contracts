@@ -3,7 +3,7 @@
 
 mod host_fs;
 
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -602,17 +602,20 @@ pub struct HttpBrokerStreamResponse {
 pub trait HttpCredentialBroker: Send + Sync {
     async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError>;
 
-    /// Execute an HTTP request against addresses resolved and policy-validated by the caller.
+    /// Execute an authorized HTTP request pinned to pre-validated socket addresses so the
+    /// transport connects strictly to those addresses without performing an unguarded OS DNS
+    /// lookup (preventing DNS-rebinding SSRF, `CS-34`).
     ///
-    /// Implementations must connect only to `pinned_addrs` for the request URL's host. The default
-    /// denies the request so brokers cannot silently discard the DNS binding.
+    /// The default implementation always fails closed with [`SdkError::CapabilityDenied`], also for
+    /// an empty address list, so brokers that cannot enforce socket-address pinning never silently
+    /// fall back to unpinned OS DNS resolution.
     async fn execute_http_pinned(
         &self,
         _req: HttpBrokerRequest,
-        _pinned_addrs: &[SocketAddr],
+        _pinned_addrs: &[std::net::SocketAddr],
     ) -> Result<HttpBrokerResponse, SdkError> {
         Err(SdkError::CapabilityDenied(
-            "HTTP credential broker does not support caller-pinned DNS".to_owned(),
+            "execute_http_pinned is not supported by this HttpCredentialBroker".into(),
         ))
     }
 
@@ -843,5 +846,61 @@ mod tests {
             }
             other => panic!("expected InvalidArgument naming sampling fields, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn default_http_broker_execute_http_pinned_never_sends_an_unpinned_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use oms_contracts::RedirectPolicy;
+
+        struct StubBroker {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl HttpCredentialBroker for StubBroker {
+            async fn execute_http(
+                &self,
+                req: HttpBrokerRequest,
+            ) -> Result<HttpBrokerResponse, SdkError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpBrokerResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: b"ok".to_vec(),
+                    final_url: req.url,
+                    redirect_count: 0,
+                })
+            }
+        }
+
+        let broker = StubBroker {
+            calls: AtomicUsize::new(0),
+        };
+        let req = HttpBrokerRequest {
+            method: "GET".to_owned(),
+            url: "https://api.example.com/search".to_owned(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            secret_handle: None,
+            credential_header: None,
+            credential_prefix: None,
+            credential_scope: None,
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: 5_000,
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+
+        let pinned: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        for addrs in [&[pinned][..], &[]] {
+            assert!(matches!(
+                broker.execute_http_pinned(req.clone(), addrs).await,
+                Err(SdkError::CapabilityDenied(_))
+            ));
+        }
+        assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
     }
 }

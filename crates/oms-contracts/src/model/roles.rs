@@ -266,9 +266,20 @@ pub enum CompactionMode {
     LocalHandoff,
     /// Surgical transcript shake trimming non-protected spans under provider constraints.
     Shake,
+    /// Delegate compaction to a provider-native remote compaction endpoint.
+    Remote,
 }
 
 impl CompactionMode {
+    /// All [`CompactionMode`] variants in canonical order.
+    pub const ALL: &[Self] = &[
+        Self::Soft,
+        Self::Handoff,
+        Self::LocalHandoff,
+        Self::Shake,
+        Self::Remote,
+    ];
+
     /// Canonical snake-case wire representation.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -276,7 +287,13 @@ impl CompactionMode {
             Self::Handoff => "handoff",
             Self::LocalHandoff => "local_handoff",
             Self::Shake => "shake",
+            Self::Remote => "remote",
         }
+    }
+
+    /// Returns `true` when this mode delegates compaction remotely to the provider.
+    pub const fn is_remote(self) -> bool {
+        matches!(self, Self::Remote)
     }
 }
 
@@ -295,6 +312,7 @@ impl FromStr for CompactionMode {
             "handoff" => Ok(Self::Handoff),
             "local_handoff" => Ok(Self::LocalHandoff),
             "shake" => Ok(Self::Shake),
+            "remote" => Ok(Self::Remote),
             _ => Err(ContractError::InvalidParameter {
                 field: "compaction_mode",
                 reason: format!("unknown compaction mode `{raw}`"),
@@ -354,14 +372,17 @@ mod tests {
 
     #[test]
     fn compaction_mode_roundtrips_all_variants() {
-        for (mode, wire) in [
-            (CompactionMode::Soft, "soft"),
-            (CompactionMode::Handoff, "handoff"),
-            (CompactionMode::LocalHandoff, "local_handoff"),
-            (CompactionMode::Shake, "shake"),
+        assert_eq!(CompactionMode::ALL.len(), 5);
+        for (mode, wire, remote) in [
+            (CompactionMode::Soft, "soft", false),
+            (CompactionMode::Handoff, "handoff", false),
+            (CompactionMode::LocalHandoff, "local_handoff", false),
+            (CompactionMode::Shake, "shake", false),
+            (CompactionMode::Remote, "remote", true),
         ] {
             assert_eq!(mode.as_str(), wire);
             assert_eq!(mode.to_string(), wire);
+            assert_eq!(mode.is_remote(), remote);
             assert_eq!(CompactionMode::from_str(wire), Ok(mode));
             let json = serde_json::to_string(&mode).unwrap();
             assert_eq!(json, format!("\"{wire}\""));

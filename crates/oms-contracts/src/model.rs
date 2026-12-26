@@ -5,6 +5,7 @@
 //! explicit tagged enums, finite validated numeric parameters, and fail-closed
 //! deserialization (`CS-34`, `CS-37`).
 
+mod presets;
 mod roles;
 
 use std::{fmt, str::FromStr};
@@ -14,7 +15,10 @@ use serde::{
     de::{self, IgnoredAny, SeqAccess, Visitor},
 };
 
-pub use self::roles::{CompactionMode, ModelRole, ModelRoleSlug};
+pub use self::{
+    presets::{EffortPolicy, ModelPreset, ModelPresetName, ThinkingEffort},
+    roles::{CompactionMode, ModelRole, ModelRoleSlug},
+};
 use crate::{
     error::ContractError,
     turn::ProviderRequestPlan,
