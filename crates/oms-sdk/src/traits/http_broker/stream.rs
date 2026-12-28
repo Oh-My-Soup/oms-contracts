@@ -49,7 +49,7 @@ impl PinnedHttpBodyWriter {
     }
 
     /// Expected wire response body byte count enforced by this writer, when fixed by
-    /// `Content-Length` or bodyless HTTP framing (`0` for `1xx`, `204`, `304`, or `HEAD`).
+    /// `Content-Length` or bodyless HTTP framing (`0` for `1xx`, `204`, `205`, `304`, or `HEAD`).
     pub const fn expected_content_length(&self) -> Option<u128> {
         self.expected_content_length
     }
@@ -275,7 +275,7 @@ impl PinnedHttpBodyStream {
     }
 
     /// Expected wire response body byte count enforced by this stream, when fixed by
-    /// `Content-Length` or bodyless HTTP framing (`0` for `1xx`, `204`, `304`, or `HEAD`).
+    /// `Content-Length` or bodyless HTTP framing (`0` for `1xx`, `204`, `205`, `304`, or `HEAD`).
     pub const fn expected_content_length(&self) -> Option<u128> {
         self.expected_content_length
     }
@@ -549,7 +549,7 @@ impl PinnedHttpResponseStream {
     /// Construct a pinned streaming response from response metadata, an enforced byte ceiling,
     /// and a raw chunk receiver.
     ///
-    /// Validates `Content-Length` and status framing (`1xx`/`204`/`304`) immediately via
+    /// Validates `Content-Length` and status framing (`1xx`/`204`/`205`/`304`) immediately via
     /// [`PinnedHttpResponseHead::expected_body_length`]: if malformed, conflicting, forbidden, or
     /// exceeding `max_response_bytes`, the receiver is dropped immediately and body reads fail
     /// closed without pulling chunks; if a fixed wire body length applies, exact length matching

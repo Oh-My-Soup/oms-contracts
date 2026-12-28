@@ -1176,12 +1176,30 @@ async fn response_stream_and_body_stream_enforce_content_length_on_init_and_tigh
 
 #[tokio::test]
 async fn not_modified_304_allows_representation_content_length_and_enforces_empty_body() {
-    // 1. 304 with Content-Length > cap and <= cap both resolve to 0 wire bytes and succeed on finish().
-    for (declared, cap) in [("99999999", 2_048), ("99999999", 0), ("512", 2_048)] {
-        let head = head_with_status(
-            304,
-            BTreeMap::from([("Content-Length".to_owned(), declared.to_owned())]),
-        );
+    // 1. 304 with valid Content-Length metadata, including identical duplicates, resolves to
+    //    0 wire bytes even when the representation length exceeds the body byte cap.
+    for (headers, cap) in [
+        (
+            BTreeMap::from([("Content-Length".to_owned(), "99999999".to_owned())]),
+            2_048,
+        ),
+        (
+            BTreeMap::from([("Content-Length".to_owned(), "99999999".to_owned())]),
+            0,
+        ),
+        (
+            BTreeMap::from([("Content-Length".to_owned(), " 512, 512\t".to_owned())]),
+            2_048,
+        ),
+        (
+            BTreeMap::from([
+                ("Content-Length".to_owned(), "512".to_owned()),
+                ("content-length".to_owned(), "\t512 ".to_owned()),
+            ]),
+            2_048,
+        ),
+    ] {
+        let head = head_with_status(304, headers);
         assert_eq!(head.expected_body_length(cap, false), Ok(Some(0)));
         assert_eq!(head.check_content_length(cap), Ok(()));
 
@@ -1286,56 +1304,56 @@ async fn not_modified_304_allows_representation_content_length_and_enforces_empt
 }
 
 #[tokio::test]
-async fn informational_1xx_and_no_content_204_forbid_nonzero_content_length_and_body_bytes() {
-    for status in [100_u16, 102, 204] {
-        // 1. Absent Content-Length and Content-Length: 0 both resolve to 0 wire bytes.
-        for headers in [
-            BTreeMap::new(),
-            BTreeMap::from([("Content-Length".to_owned(), "0".to_owned())]),
-            BTreeMap::from([("content-length".to_owned(), " 0 , 0 ".to_owned())]),
-        ] {
-            let head = head_with_status(status, headers);
-            assert_eq!(head.expected_body_length(2_048, false), Ok(Some(0)));
-            assert_eq!(head.check_content_length(2_048), Ok(()));
-
-            let (writer, stream) = PinnedHttpResponseStream::channel(head, 2_048, 2);
-            assert_eq!(writer.expected_content_length(), Some(0));
-            assert_eq!(writer.finish().await, Ok(true));
-            let resp = stream
-                .collect_bounded(2_048, Duration::from_secs(5))
-                .await
-                .unwrap();
-            assert_eq!(resp.status, status);
-            assert_eq!(resp.body, Vec::<u8>::new());
-        }
-
-        // 2. Non-zero, malformed, conflicting, or u128-overflow Content-Length fails upfront.
-        for bad_cl in [
-            "1",
-            "99999999",
-            "0, 1",
-            "abc",
-            "9999999999999999999999999999999999999999999999",
-        ] {
-            let head = head_with_status(
-                status,
-                BTreeMap::from([("Content-Length".to_owned(), bad_cl.to_owned())]),
-            );
-            assert!(matches!(
-                head.check_content_length(2_048),
-                Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
-            ));
-            let (tx, rx) = mpsc::channel(2);
-            let mut stream = PinnedHttpResponseStream::new(head, 2_048, rx);
-            assert!(tx.is_closed());
-            assert!(matches!(
-                stream.body_mut().next_chunk().await,
-                Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
-            ));
-        }
-
-        // 3. Even when Content-Length is absent, stray body bytes are rejected by writer & consumer.
+async fn informational_1xx_and_no_content_204_reject_any_content_length_and_body_bytes() {
+    for status in [100_u16, 102, 199, 204] {
+        // No Content-Length is the only valid header framing for 1xx/204.
         let bare_head = head_with_status(status, BTreeMap::new());
+        assert_eq!(bare_head.expected_body_length(2_048, false), Ok(Some(0)));
+        assert_eq!(bare_head.check_content_length(2_048), Ok(()));
+        let (writer, stream) = PinnedHttpResponseStream::channel(bare_head.clone(), 2_048, 2);
+        assert_eq!(writer.expected_content_length(), Some(0));
+        assert_eq!(writer.finish().await, Ok(true));
+        let resp = stream
+            .collect_bounded(2_048, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, status);
+        assert_eq!(resp.body, Vec::<u8>::new());
+
+        // RFC 9110 §8.6 forbids the field itself, including zero, duplicate, and malformed values.
+        for headers in [
+            BTreeMap::from([("Content-Length".to_owned(), "0".to_owned())]),
+            BTreeMap::from([("content-length".to_owned(), " 0, 0 ".to_owned())]),
+            BTreeMap::from([
+                ("Content-Length".to_owned(), "0".to_owned()),
+                ("content-length".to_owned(), "0".to_owned()),
+            ]),
+            BTreeMap::from([("Content-Length".to_owned(), "1".to_owned())]),
+            BTreeMap::from([("Content-Length".to_owned(), "abc".to_owned())]),
+            BTreeMap::from([(
+                "Content-Length".to_owned(),
+                "9999999999999999999999999999999999999999999999".to_owned(),
+            )]),
+        ] {
+            let forbidden_head = head_with_status(status, headers);
+            assert!(matches!(
+                forbidden_head.expected_body_length(2_048, false),
+                Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+            ));
+            assert!(matches!(
+                forbidden_head.check_content_length(2_048),
+                Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+            ));
+            let (forbidden_writer, mut forbidden_stream) =
+                PinnedHttpResponseStream::channel(forbidden_head, 2_048, 2);
+            assert!(forbidden_writer.is_closed());
+            assert!(matches!(
+                forbidden_stream.body_mut().next_chunk().await,
+                Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+            ));
+        }
+
+        // A stray body is rejected by both the source writer and raw-channel defense in depth.
         let (mut writer_stray, stream_stray) =
             PinnedHttpResponseStream::channel(bare_head.clone(), 2_048, 2);
         assert!(matches!(
@@ -1363,7 +1381,7 @@ async fn informational_1xx_and_no_content_204_forbid_nonzero_content_length_and_
         ));
         assert!(raw_tx.is_closed());
 
-        // 4. Premature drop without finish() fails closed with ConnectionLost.
+        // Bodyless framing still requires explicit End; producer drop is ConnectionLost.
         let (dropped_writer, dropped_stream) =
             PinnedHttpResponseStream::channel(bare_head, 2_048, 2);
         drop(dropped_writer);
@@ -1377,10 +1395,97 @@ async fn informational_1xx_and_no_content_204_forbid_nonzero_content_length_and_
 }
 
 #[tokio::test]
+async fn reset_content_205_allows_only_zero_length_framing_and_forbids_body_bytes() {
+    // 205 permits no content. Absent and valid zero Content-Length framing complete only on End.
+    for headers in [
+        BTreeMap::new(),
+        BTreeMap::from([("Content-Length".to_owned(), "0".to_owned())]),
+        BTreeMap::from([("content-length".to_owned(), " 0, 0 ".to_owned())]),
+        BTreeMap::from([
+            ("Content-Length".to_owned(), "0".to_owned()),
+            ("content-length".to_owned(), "\t0 ".to_owned()),
+        ]),
+    ] {
+        let head = head_with_status(205, headers);
+        assert_eq!(head.expected_body_length(2_048, false), Ok(Some(0)));
+        assert_eq!(head.check_content_length(2_048), Ok(()));
+        let (writer, stream) = PinnedHttpResponseStream::channel(head, 2_048, 2);
+        assert_eq!(writer.expected_content_length(), Some(0));
+        assert_eq!(writer.finish().await, Ok(true));
+        let resp = stream
+            .collect_bounded(2_048, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 205);
+        assert_eq!(resp.body, Vec::<u8>::new());
+    }
+
+    // Non-zero, conflicting, malformed, and overflowing lengths fail closed before body reads.
+    for bad_cl in [
+        "1",
+        "0, 1",
+        "abc",
+        "9999999999999999999999999999999999999999999999",
+    ] {
+        let bad_head = head_with_status(
+            205,
+            BTreeMap::from([("Content-Length".to_owned(), bad_cl.to_owned())]),
+        );
+        assert!(matches!(
+            bad_head.check_content_length(2_048),
+            Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+        ));
+        let (bad_writer, mut bad_stream) = PinnedHttpResponseStream::channel(bad_head, 2_048, 2);
+        assert!(bad_writer.is_closed());
+        assert!(matches!(
+            bad_stream.body_mut().next_chunk().await,
+            Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+        ));
+    }
+
+    let bare_head = head_with_status(205, BTreeMap::new());
+    let (mut writer_stray, stream_stray) =
+        PinnedHttpResponseStream::channel(bare_head.clone(), 2_048, 2);
+    assert!(matches!(
+        writer_stray.send_chunk(b"x").await,
+        Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+    ));
+    assert!(matches!(
+        stream_stray
+            .collect_bounded(2_048, Duration::from_secs(5))
+            .await,
+        Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+    ));
+
+    let (raw_tx, raw_rx) = mpsc::channel(2);
+    raw_tx
+        .send(Ok(PinnedHttpStreamFrame::Chunk(b"x".to_vec())))
+        .await
+        .unwrap();
+    let raw_stream = PinnedHttpResponseStream::new(bare_head.clone(), 2_048, raw_rx);
+    assert!(matches!(
+        raw_stream
+            .collect_bounded(2_048, Duration::from_secs(5))
+            .await,
+        Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+    ));
+    assert!(raw_tx.is_closed());
+
+    let (dropped_writer, dropped_stream) = PinnedHttpResponseStream::channel(bare_head, 2_048, 2);
+    drop(dropped_writer);
+    assert!(matches!(
+        dropped_stream
+            .collect_bounded(2_048, Duration::from_secs(5))
+            .await,
+        Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+    ));
+}
+
+#[tokio::test]
 async fn head_without_body_preserves_content_length_metadata_and_enforces_empty_wire_body() {
     let head_ok = sample_head(BTreeMap::from([(
         "Content-Length".to_owned(),
-        "99999999".to_owned(),
+        "99999999, 99999999".to_owned(),
     )]));
 
     // 1. channel_without_body preserves valid Content-Length > cap even when collect_bounded

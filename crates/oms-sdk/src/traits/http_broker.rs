@@ -45,11 +45,13 @@ impl PinnedHttpResponseHead {
     ///
     /// Inspects every `Content-Length` header case-insensitively, splits comma-joined values
     /// (produced when duplicate headers are coalesced), and trims strictly HTTP OWS (`' '` and
-    /// `'\t'`). Behavior is fail-closed per RFC 9110 §8.6/§9.3.2/§15.4.5 and RFC 9112 §6.3:
-    /// - `1xx` (`100..=199`) and `204 No Content`: never carry a message body and forbid non-zero
-    ///   `Content-Length`. Absent or `0` returns `Ok(Some(0))`; any non-zero, malformed,
-    ///   conflicting, or `u128`-overflowing value fails closed with
-    ///   [`PinnedHttpStreamError::Sdk`] wrapping [`SdkError::ConnectionLost`].
+    /// `'\t'`). Behavior is fail-closed per RFC 9110 §8.6/§9.3.2/§15.3.6/§15.4.5 and RFC 9112
+    /// §6.3:
+    /// - `1xx` (`100..=199`) and `204 No Content`: forbid the `Content-Length` field entirely,
+    ///   including a value of `0`, and always carry 0 wire body bytes.
+    /// - `205 Reset Content`: carries 0 wire body bytes. An absent or valid zero
+    ///   `Content-Length` is accepted; non-zero, malformed, conflicting, or `u128`-overflowing
+    ///   values fail closed with [`SdkError::ConnectionLost`].
     /// - `304 Not Modified` or `without_body == true` (such as `HEAD`): carry 0 wire body bytes
     ///   while legitimately carrying representation `Content-Length` metadata (even above
     ///   `max_response_bytes`). Validates syntax (malformed, conflicting, or `u128`-overflowing
@@ -68,8 +70,9 @@ impl PinnedHttpResponseHead {
         max_response_bytes: usize,
         without_body: bool,
     ) -> Result<Option<u128>, PinnedHttpStreamError> {
-        let forbids_nonzero_cl = matches!(self.status, 100..=199 | 204);
-        let bodyless = forbids_nonzero_cl || self.status == 304 || without_body;
+        let content_length_forbidden = matches!(self.status, 100..=199 | 204);
+        let status_forbids_body = matches!(self.status, 100..=199 | 204 | 205 | 304);
+        let bodyless = status_forbids_body || without_body;
         let max_u128 = usize_to_u128(max_response_bytes);
         let mut seen_length: Option<u128> = None;
         let mut conflicting_lengths: Option<(u128, u128)> = None;
@@ -79,6 +82,14 @@ impl PinnedHttpResponseHead {
         for (name, value) in &self.headers {
             if !name.eq_ignore_ascii_case("content-length") {
                 continue;
+            }
+            if content_length_forbidden {
+                return Err(PinnedHttpStreamError::Sdk(SdkError::connection_lost(
+                    format!(
+                        "Content-Length header forbidden on HTTP {} response",
+                        self.status
+                    ),
+                )));
             }
             for raw_part in value.split(',') {
                 let trimmed = raw_part.trim_matches([' ', '\t']);
@@ -129,16 +140,14 @@ impl PinnedHttpResponseHead {
                 ),
             )));
         }
-        if forbids_nonzero_cl {
+        if self.status == 205 {
             if let Some(declared) = seen_length.filter(|length| *length > 0) {
                 return Err(PinnedHttpStreamError::Sdk(SdkError::connection_lost(
                     format!(
-                        "non-zero Content-Length header ({declared} bytes) forbidden on HTTP {} response",
-                        self.status
+                        "non-zero Content-Length header ({declared} bytes) forbidden on HTTP 205 response"
                     ),
                 )));
             }
-            return Ok(Some(0));
         }
         if bodyless {
             return Ok(Some(0));
