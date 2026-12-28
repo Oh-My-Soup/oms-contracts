@@ -227,6 +227,80 @@ fn content_length_check_rejects_oversized_mixed_case_duplicate_and_overflowing_h
             observed_bytes: None,
         })
     );
+
+    // Identical duplicate values (including HTTP OWS space/tab padding) are accepted.
+    assert!(
+        sample_head(BTreeMap::from([(
+            "content-length".to_owned(),
+            " 512\t,  512 ".to_owned(),
+        )]))
+        .check_content_length(2_048)
+        .is_ok()
+    );
+    assert!(
+        sample_head(BTreeMap::from([
+            ("Content-Length".to_owned(), "512".to_owned()),
+            ("content-length".to_owned(), "\t512 ".to_owned()),
+        ]))
+        .check_content_length(2_048)
+        .is_ok()
+    );
+
+    // Conflicting duplicate values within cap fail closed as ConnectionLost (RFC 9112 §6.3).
+    assert!(matches!(
+        sample_head(BTreeMap::from([(
+            "content-length".to_owned(),
+            "10, 20".to_owned(),
+        )]))
+        .check_content_length(2_048),
+        Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+    ));
+    assert!(matches!(
+        sample_head(BTreeMap::from([
+            ("Content-Length".to_owned(), "10".to_owned()),
+            ("content-length".to_owned(), "20".to_owned()),
+        ]))
+        .check_content_length(2_048),
+        Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+    ));
+
+    // Oversized valid value still reports ResponseTooLarge even beside malformed values.
+    assert_eq!(
+        sample_head(BTreeMap::from([(
+            "content-length".to_owned(),
+            "abc, 99999999".to_owned(),
+        )]))
+        .check_content_length(2_048),
+        Err(PinnedHttpStreamError::ResponseTooLarge {
+            limit_bytes: 2_048,
+            observed_bytes: Some(99_999_999),
+        })
+    );
+
+    // Malformed, signed, empty, and non-OWS-padded Content-Length values fail closed.
+    for bad in [
+        "",
+        "   ",
+        "-1",
+        "+99999999",
+        "10, ",
+        "abc",
+        "99999999 bytes",
+        "10\r\n",
+        "10\u{00a0}",
+    ] {
+        assert!(
+            matches!(
+                sample_head(BTreeMap::from([(
+                    "content-length".to_owned(),
+                    bad.to_owned(),
+                )]))
+                .check_content_length(2_048),
+                Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+            ),
+            "expected malformed Content-Length {bad:?} to fail closed"
+        );
+    }
 }
 
 #[tokio::test]
@@ -489,4 +563,124 @@ async fn collect_bounded_enforces_deadline_handles_rejected_stream_and_converts_
     let sdk_denied: SdkError =
         PinnedHttpStreamError::Sdk(SdkError::CapabilityDenied("denied".into())).into();
     assert_eq!(sdk_denied, SdkError::CapabilityDenied("denied".into()));
+}
+
+#[tokio::test]
+async fn pinned_body_writer_does_not_inflate_bytes_sent_when_closed_under_backpressure() {
+    let (mut writer, mut stream) =
+        PinnedHttpResponseStream::channel(sample_head(BTreeMap::new()), 100, 1);
+
+    // Fill the single-slot channel buffer.
+    assert_eq!(writer.send_chunk(b"abcd").await, Ok(true));
+    assert_eq!(writer.bytes_sent(), 4);
+
+    // Second send blocks awaiting channel capacity via reserve().
+    let sender_task = tokio::spawn(async move {
+        let res = writer.send_chunk(b"12345678").await;
+        (res, writer.bytes_sent(), writer.is_closed())
+    });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    stream.close();
+    let (res, bytes_sent, is_closed) = sender_task.await.unwrap();
+    assert_eq!(res, Ok(false));
+    assert_eq!(bytes_sent, 4);
+    assert!(is_closed);
+}
+
+#[tokio::test]
+async fn collect_bounded_rejects_zero_deadline_on_ready_chunks_and_halts_trickle_dos() {
+    // 1. Pre-queued ready chunk must not bypass a zero/expired deadline.
+    let (mut ready_writer, ready_stream) =
+        PinnedHttpResponseStream::channel(sample_head(BTreeMap::new()), 2_048, 2);
+    assert_eq!(ready_writer.send_chunk(b"already-queued").await, Ok(true));
+    let zero_err = ready_stream
+        .collect_bounded(2_048, Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(matches!(zero_err, PinnedHttpStreamError::TimedOut(_)));
+    assert!(ready_writer.is_closed());
+
+    // 2. Hostile ready empty chunks on a raw channel must not bypass a zero/expired deadline.
+    let (empty_tx, empty_rx) = mpsc::channel(4);
+    empty_tx.send(Ok(Vec::new())).await.unwrap();
+    empty_tx.send(Ok(Vec::new())).await.unwrap();
+    let empty_stream = PinnedHttpResponseStream::new(sample_head(BTreeMap::new()), 2_048, empty_rx);
+    let empty_err = empty_stream
+        .collect_bounded(2_048, Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_err, PinnedHttpStreamError::TimedOut(_)));
+    assert!(empty_tx.is_closed());
+
+    // 3. Trickle-DoS: steady small chunks faster than the total timeout must still hit the
+    //    single absolute deadline (never resetting per chunk) and wake writer.closed().
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sent_bg = Arc::clone(&sent);
+    let (mut trickle_writer, trickle_stream) =
+        PinnedHttpResponseStream::channel(sample_head(BTreeMap::new()), 2_048, 1);
+    let producer = tokio::spawn(async move {
+        for _ in 0..30 {
+            tokio::select! {
+                () = trickle_writer.closed() => break,
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            match trickle_writer.send_chunk(b"tiny").await {
+                Ok(true) => {
+                    sent_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(false) | Err(_) => break,
+            }
+        }
+    });
+
+    let trickle_err = trickle_stream
+        .collect_bounded(2_048, Duration::from_millis(45))
+        .await
+        .unwrap_err();
+    assert!(matches!(trickle_err, PinnedHttpStreamError::TimedOut(_)));
+    producer.await.unwrap();
+    let sent_count = sent.load(Ordering::SeqCst);
+    assert!(
+        sent_count < 30,
+        "trickle-DoS producer should abort well before 30 chunks (sent {sent_count})"
+    );
+}
+
+#[tokio::test]
+async fn tighten_limit_below_bytes_read_drops_channel_immediately_and_fails_next_chunk() {
+    let (mut writer, stream) =
+        PinnedHttpResponseStream::channel(sample_head(BTreeMap::new()), 4_096, 2);
+    let (_head, mut body) = stream.into_parts();
+
+    assert_eq!(writer.send_chunk(&[b'a'; 1_000]).await, Ok(true));
+    let first = body.next_chunk().await.unwrap().unwrap();
+    assert_eq!(first.len(), 1_000);
+    assert_eq!(body.bytes_read(), 1_000);
+
+    let close_watch = tokio::spawn(async move {
+        tokio::select! {
+            () = writer.closed() => true,
+            () = tokio::time::sleep(Duration::from_secs(5)) => false,
+        }
+    });
+
+    // Tightening below bytes_read drops the receiver immediately, before next_chunk() is called.
+    body.tighten_limit(500);
+    assert!(close_watch.await.unwrap());
+
+    // Further tightening stays monotonic and never weakens on a looser limit.
+    body.tighten_limit(250);
+    body.tighten_limit(800);
+    assert_eq!(body.max_response_bytes(), 250);
+
+    assert_eq!(
+        body.next_chunk().await,
+        Err(PinnedHttpStreamError::ResponseTooLarge {
+            limit_bytes: 250,
+            observed_bytes: Some(1_000),
+        })
+    );
+    assert_eq!(body.next_chunk().await, Ok(None));
 }

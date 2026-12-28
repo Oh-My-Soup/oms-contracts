@@ -36,23 +36,37 @@ pub struct PinnedHttpResponseHead {
 }
 
 impl PinnedHttpResponseHead {
-    /// Reject responses whose declared `Content-Length` header exceeds `max_response_bytes`.
+    /// Reject responses whose declared `Content-Length` header is malformed, conflicting, or
+    /// exceeds `max_response_bytes`.
     ///
-    /// Inspects every `Content-Length` header case-insensitively and splits comma-joined values
-    /// (produced when duplicate headers are coalesced). An all-digit length that exceeds `u128`
-    /// is treated as exceeding any finite `max_response_bytes` cap.
+    /// Inspects every `Content-Length` header case-insensitively, splits comma-joined values
+    /// (produced when duplicate headers are coalesced), and trims strictly HTTP OWS (`' '` and
+    /// `'\t'`). Behavior is fail-closed:
+    /// - Any valid decimal value exceeding `max_response_bytes` (or overflowing `u128`) returns
+    ///   [`PinnedHttpStreamError::ResponseTooLarge`].
+    /// - Any empty, signed (`+`/`-`), non-ASCII-digit, or non-OWS-padded value returns
+    ///   [`PinnedHttpStreamError::Sdk`] wrapping [`SdkError::ConnectionLost`] (preserving
+    ///   RFC-0001 §2.2 post-dispatch outcome-unknown semantics).
+    /// - Conflicting duplicate `Content-Length` values within the byte ceiling (RFC 9112 §6.3)
+    ///   fail closed with [`SdkError::ConnectionLost`], while identical duplicate values are
+    ///   accepted.
     pub fn check_content_length(
         &self,
         max_response_bytes: usize,
     ) -> Result<(), PinnedHttpStreamError> {
         let max_u128 = usize_to_u128(max_response_bytes);
+        let mut seen_length: Option<u128> = None;
+        let mut conflicting_lengths: Option<(u128, u128)> = None;
+        let mut malformed = false;
+
         for (name, value) in &self.headers {
             if !name.eq_ignore_ascii_case("content-length") {
                 continue;
             }
             for raw_part in value.split(',') {
-                let trimmed = raw_part.trim();
+                let trimmed = raw_part.trim_matches([' ', '\t']);
                 if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+                    malformed = true;
                     continue;
                 }
                 match trimmed.parse::<u128>() {
@@ -63,6 +77,13 @@ impl PinnedHttpResponseHead {
                                 Some(declared),
                             ));
                         }
+                        if let Some(previous) = seen_length {
+                            if previous != declared && conflicting_lengths.is_none() {
+                                conflicting_lengths = Some((previous, declared));
+                            }
+                        } else {
+                            seen_length = Some(declared);
+                        }
                     }
                     Err(_) => {
                         return Err(PinnedHttpStreamError::response_too_large(
@@ -72,6 +93,19 @@ impl PinnedHttpResponseHead {
                     }
                 }
             }
+        }
+
+        if malformed {
+            return Err(PinnedHttpStreamError::Sdk(SdkError::connection_lost(
+                "malformed Content-Length header on pinned HTTP response",
+            )));
+        }
+        if let Some((first, second)) = conflicting_lengths {
+            return Err(PinnedHttpStreamError::Sdk(SdkError::connection_lost(
+                format!(
+                    "conflicting Content-Length headers ({first} vs {second}) on pinned HTTP response"
+                ),
+            )));
         }
         Ok(())
     }
@@ -194,11 +228,12 @@ impl PinnedHttpBodyWriter {
         if chunk.is_empty() {
             return Ok(true);
         }
-        self.bytes_sent = total;
-        if self.tx.send(Ok(chunk.to_vec())).await.is_err() {
+        let Ok(permit) = self.tx.reserve().await else {
             self.terminated = true;
             return Ok(false);
-        }
+        };
+        permit.send(Ok(chunk.to_vec()));
+        self.bytes_sent = total;
         Ok(true)
     }
 
@@ -273,9 +308,30 @@ impl PinnedHttpBodyStream {
     /// Tighten the enforced response body byte ceiling to `min(current, max_response_bytes)`.
     ///
     /// Callers can only tighten this bound; they can never raise a stricter ceiling set by the
-    /// broker.
+    /// broker. If the stream has already yielded more bytes than the tightened ceiling, the
+    /// underlying channel receiver is dropped immediately so the producer aborts upstream reads
+    /// at once and subsequent reads deterministically return
+    /// [`PinnedHttpStreamError::ResponseTooLarge`].
     pub fn tighten_limit(&mut self, max_response_bytes: usize) {
         self.max_response_bytes = self.max_response_bytes.min(max_response_bytes);
+        if self.bytes_read > self.max_response_bytes {
+            let observed = usize_to_u128(self.bytes_read);
+            let limit_bytes = self.max_response_bytes;
+            match &mut self.source {
+                BodyStreamSource::Channel(_) | BodyStreamSource::Closed => {
+                    self.source = BodyStreamSource::Failed(
+                        PinnedHttpStreamError::response_too_large(limit_bytes, observed),
+                    );
+                }
+                BodyStreamSource::Failed(PinnedHttpStreamError::ResponseTooLarge {
+                    limit_bytes: existing_limit,
+                    ..
+                }) => {
+                    *existing_limit = (*existing_limit).min(limit_bytes);
+                }
+                BodyStreamSource::Failed(_) => {}
+            }
+        }
     }
 
     /// Receive the next chunk while enforcing `max_response_bytes`.
@@ -332,6 +388,12 @@ impl PinnedHttpBodyStream {
     ) -> Result<Vec<u8>, PinnedHttpStreamError> {
         self.tighten_limit(max_response_bytes);
         let effective_limit = self.max_response_bytes;
+        if let BodyStreamSource::Failed(_) = &self.source {
+            return match self.next_chunk().await {
+                Err(err) => Err(err),
+                Ok(_) => Ok(Vec::new()),
+            };
+        }
         if self.bytes_read > effective_limit {
             let observed = usize_to_u128(self.bytes_read);
             self.close();
@@ -347,6 +409,13 @@ impl PinnedHttpBodyStream {
         let mut body = Vec::new();
 
         loop {
+            if Instant::now() >= deadline {
+                self.close();
+                return Err(PinnedHttpStreamError::TimedOut(format!(
+                    "pinned HTTP response body timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
             let next = timeout_at(deadline, self.next_chunk()).await;
             match next {
                 Ok(Ok(Some(chunk))) => {
