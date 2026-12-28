@@ -32,6 +32,7 @@ pub use traits::{
     HostFsReadRequest, HostFsReadResponse, HostFsRemoveRequest, HostFsRenameRequest,
     HostFsStatRequest, HostFsStatResponse, HostFsWriteRequest, HostFsWriteResponse,
     HttpBrokerStreamResponse, HttpCredentialBroker, MemorySystem, Middleware, NoopProgressSink,
-    ProgressReporter, ProgressSink, Provider, SessionStore, Tool, ToolExecutionContext,
-    TrajectoryObserver, TrustedApprovalChannel,
+    PinnedHttpBodyStream, PinnedHttpBodyWriter, PinnedHttpResponseHead, PinnedHttpResponseStream,
+    PinnedHttpStreamChunk, PinnedHttpStreamError, ProgressReporter, ProgressSink, Provider,
+    SessionStore, Tool, ToolExecutionContext, TrajectoryObserver, TrustedApprovalChannel,
 };
