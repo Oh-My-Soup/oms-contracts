@@ -8,12 +8,14 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+flate2.workspace = true
 oms-contracts.workspace = true
 oms-sdk.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 semver.workspace = true

@@ -17,7 +17,9 @@ pub mod model_rules;
 pub mod projection_constraints;
 pub mod projection_digest;
 pub mod replay_store;
+pub mod request_compression;
 pub mod retry;
+pub mod schema_adapt;
 pub mod scrub;
 pub mod sse;
 pub mod stream_heal;
@@ -55,6 +57,14 @@ pub use replay_store::{
     InMemoryReplayPayloadStore, ReplayDigestMismatch, ReplayPayloadStore, load_verified_payload,
     store_verified_payload,
 };
+pub use request_compression::{
+    CompressedRequestBody, CompressionCodec, CompressionLimits, DEFAULT_GZIP_LEVEL,
+    DEFAULT_MAX_CACHED_HOSTS, DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_ZSTD_LEVEL, HARD_MAX_CACHED_HOSTS, HARD_MAX_INPUT_BYTES, HARD_MAX_OUTPUT_BYTES,
+    HostCompressionCache, MAX_HOST_KEY_BYTES, MIN_COMPRESSED_BODY_BYTES, RequestCompressionError,
+    compress_request_body, compress_request_body_with_limits, is_compression_rejection_status,
+    maybe_compress_request_body,
+};
 pub use retry::{
     DEFAULT_BASE_DELAY, DEFAULT_EMPTY_COMPLETION_RETRIES, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_DELAY,
     DEFAULT_MAX_TOTAL_WAIT, EmptyCompletionRetryDecision, EmptyCompletionSkipReason, EventGate,
@@ -69,6 +79,12 @@ pub use retry::{
     is_retryable_sdk_error, parse_retry_after, parse_retry_after_headers, parse_retry_after_ms,
     provider_rejected_from_http_outcome, run_pre_delta_turn, sleep_or_receiver_closed,
     sleep_with_sleeper_or_closed,
+};
+pub use schema_adapt::{
+    DEFAULT_MAX_SCHEMA_DEPTH, DEFAULT_MAX_SCHEMA_NODES, DEFAULT_MAX_SCHEMA_OUTPUT_BYTES,
+    HARD_MAX_SCHEMA_DEPTH, HARD_MAX_SCHEMA_NODES, HARD_MAX_SCHEMA_OUTPUT_BYTES, SchemaAdaptError,
+    SchemaAdaptLimits, SchemaTarget, adapt_tool_schema, adapt_tool_schema_with_limits,
+    dereference_json_schema, dereference_json_schema_with_limits,
 };
 pub use scrub::{
     REDACTED_CREDENTIAL, scrub_error_label, scrub_error_message, scrub_raw_body_excerpt,
