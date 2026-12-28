@@ -28,7 +28,7 @@ pub use self::{
     http_broker::{
         HttpBrokerStreamResponse, HttpCredentialBroker, PinnedHttpBodyStream, PinnedHttpBodyWriter,
         PinnedHttpResponseHead, PinnedHttpResponseStream, PinnedHttpStreamChunk,
-        PinnedHttpStreamError,
+        PinnedHttpStreamError, PinnedHttpStreamFrame,
     },
 };
 use crate::error::SdkError;
