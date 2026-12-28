@@ -333,9 +333,18 @@ impl<'de> Visitor<'de> for FieldValueSeed<'_> {
                 })?;
                 Ok(ElicitationFieldValue::Number(float_val))
             }
+            ("number", BoundedDeferredFieldValue::Uint(val)) => {
+                let float_val = serde_json::Number::from(val).as_f64().ok_or_else(|| {
+                    de::Error::custom("unsigned integer value is not representable as f64")
+                })?;
+                Ok(ElicitationFieldValue::Number(float_val))
+            }
             ("integer", BoundedDeferredFieldValue::Int(val)) => {
                 Ok(ElicitationFieldValue::Integer(val))
             }
+            ("integer", BoundedDeferredFieldValue::Uint(val)) => i64::try_from(val)
+                .map(ElicitationFieldValue::Integer)
+                .map_err(|_| de::Error::custom("integer value out of i64 range")),
             ("boolean", BoundedDeferredFieldValue::Bool(flag)) => {
                 Ok(ElicitationFieldValue::Boolean(flag))
             }
@@ -374,6 +383,7 @@ enum BoundedDeferredFieldValue {
     String(String),
     Float(f64),
     Int(i64),
+    Uint(u64),
     Bool(bool),
     MultiSelect(Vec<String>),
     Group(BTreeMap<String, ElicitationFieldValue>),
@@ -410,13 +420,8 @@ impl<'de> Visitor<'de> for BoundedDeferredSeed<'_> {
         Ok(BoundedDeferredFieldValue::Int(v))
     }
 
-    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        i64::try_from(v)
-            .map(BoundedDeferredFieldValue::Int)
-            .map_err(|_| de::Error::custom("integer value out of i64 range"))
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(BoundedDeferredFieldValue::Uint(v))
     }
 
     fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {

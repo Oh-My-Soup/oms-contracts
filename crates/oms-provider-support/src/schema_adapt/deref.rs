@@ -28,6 +28,20 @@ const SCHEMA_VALUE_KEYS: &[&str] = &[
     "unevaluatedProperties",
 ];
 
+/// Non-validating JSON Schema metadata and core keywords that can safely merge onto an
+/// inlined `$ref` target without altering or widening validation semantics.
+const NON_VALIDATING_REF_SIBLING_KEYS: &[&str] = &[
+    "title",
+    "description",
+    "default",
+    "examples",
+    "$comment",
+    "$schema",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+];
+
 pub(crate) struct SchemaBudget {
     nodes: usize,
     max_nodes: usize,
@@ -176,17 +190,7 @@ fn dereference_node(
         visiting.pop();
         let inlined = resolved_result?;
 
-        let has_siblings = object
-            .keys()
-            .any(|key| key != "$ref" && key != "$defs" && key != "definitions");
-        if !has_siblings {
-            return Ok(inlined);
-        }
-
-        let mut merged = match inlined {
-            Value::Object(inlined_map) => inlined_map,
-            other => return Ok(other),
-        };
+        let mut siblings = Map::new();
         for (key, value) in object {
             if key == "$ref" || key == "$defs" || key == "definitions" {
                 continue;
@@ -194,9 +198,30 @@ fn dereference_node(
             budget.charge_bytes(key.len().saturating_add(3))?;
             let deref_value =
                 dereference_keyword(key, value, root, visiting, next_depth, limits, budget)?;
-            merged.insert(key.clone(), deref_value);
+            siblings.insert(key.clone(), deref_value);
         }
-        return Ok(Value::Object(merged));
+        if siblings.is_empty() {
+            return Ok(inlined);
+        }
+
+        let only_non_validating_siblings = siblings
+            .keys()
+            .all(|key| NON_VALIDATING_REF_SIBLING_KEYS.contains(&key.as_str()));
+        if only_non_validating_siblings {
+            if let Value::Object(mut merged) = inlined {
+                merged.extend(siblings);
+                return Ok(Value::Object(merged));
+            }
+        }
+
+        budget.charge_node(10)?;
+        budget.charge_node(2)?;
+        let mut conjunctive = Map::new();
+        conjunctive.insert(
+            "allOf".to_owned(),
+            Value::Array(vec![inlined, Value::Object(siblings)]),
+        );
+        return Ok(Value::Object(conjunctive));
     }
 
     let next_depth = depth

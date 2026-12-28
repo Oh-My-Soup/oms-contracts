@@ -367,3 +367,86 @@ fn elicitation_validation_enforces_string_default_length_and_multiselect_bounds_
     );
     assert!(ElicitationResponseDto::accept("req-dup", dup_response).is_err());
 }
+
+#[test]
+fn elicitation_response_number_and_integer_decoding_is_independent_of_json_key_order() {
+    let over_signed_max: u64 = 9_223_372_036_854_775_808;
+    let unsigned_max: u64 = u64::MAX;
+
+    for large_unsigned in [over_signed_max, unsigned_max] {
+        let expected_f64 = serde_json::Number::from(large_unsigned).as_f64().unwrap();
+
+        // Direct `ElicitationFieldValue`: `kind` before `value` and `value` before `kind`
+        // MUST both accept `u64 > i64::MAX` for `number` with identical decoded values.
+        let kind_first_number = format!(r#"{{"kind":"number","value":{large_unsigned}}}"#);
+        let value_first_number = format!(r#"{{"value":{large_unsigned},"kind":"number"}}"#);
+        let decoded_kind_first: ElicitationFieldValue =
+            serde_json::from_str(&kind_first_number).unwrap();
+        let decoded_value_first: ElicitationFieldValue =
+            serde_json::from_str(&value_first_number).unwrap();
+        assert_eq!(
+            decoded_kind_first,
+            ElicitationFieldValue::Number(expected_f64)
+        );
+        assert_eq!(decoded_value_first, decoded_kind_first);
+
+        // Inside `ElicitationResponseDto`, both key orders accept `number` identically.
+        let resp_kind_first = format!(
+            r#"{{"request_id":"req-num","action":"accept","content":{{"metric":{kind_first_number}}}}}"#
+        );
+        let resp_value_first = format!(
+            r#"{{"request_id":"req-num","action":"accept","content":{{"metric":{value_first_number}}}}}"#
+        );
+        let decoded_resp_kind: ElicitationResponseDto =
+            serde_json::from_str(&resp_kind_first).unwrap();
+        let decoded_resp_value: ElicitationResponseDto =
+            serde_json::from_str(&resp_value_first).unwrap();
+        assert_eq!(decoded_resp_value, decoded_resp_kind);
+
+        // For `integer`, BOTH key orders MUST reject `u64 > i64::MAX` fail-closed.
+        let kind_first_int = format!(r#"{{"kind":"integer","value":{large_unsigned}}}"#);
+        let value_first_int = format!(r#"{{"value":{large_unsigned},"kind":"integer"}}"#);
+        assert!(serde_json::from_str::<ElicitationFieldValue>(&kind_first_int).is_err());
+        assert!(serde_json::from_str::<ElicitationFieldValue>(&value_first_int).is_err());
+
+        let resp_int_kind = format!(
+            r#"{{"request_id":"req-int","action":"accept","content":{{"count":{kind_first_int}}}}}"#
+        );
+        let resp_int_value = format!(
+            r#"{{"request_id":"req-int","action":"accept","content":{{"count":{value_first_int}}}}}"#
+        );
+        assert!(serde_json::from_str::<ElicitationResponseDto>(&resp_int_kind).is_err());
+        assert!(serde_json::from_str::<ElicitationResponseDto>(&resp_int_value).is_err());
+    }
+
+    // Boundary `i64::MAX` decodes identically in both key orders for `integer` and `number`.
+    let signed_max = i64::MAX;
+    let int_kind_first: ElicitationFieldValue =
+        serde_json::from_str(&format!(r#"{{"kind":"integer","value":{signed_max}}}"#)).unwrap();
+    let int_value_first: ElicitationFieldValue =
+        serde_json::from_str(&format!(r#"{{"value":{signed_max},"kind":"integer"}}"#)).unwrap();
+    assert_eq!(int_kind_first, ElicitationFieldValue::Integer(signed_max));
+    assert_eq!(int_value_first, int_kind_first);
+
+    // Schema field bounds and defaults for `number` vs `integer` are also key-order invariant.
+    let schema_type_first = format!(
+        r#"{{"fields":[{{"name":"big","kind":{{"type":"number","minimum":{over_signed_max},"maximum":{unsigned_max},"default":{over_signed_max}}}}}]}}"#
+    );
+    let schema_bounds_first = format!(
+        r#"{{"fields":[{{"name":"big","kind":{{"minimum":{over_signed_max},"maximum":{unsigned_max},"default":{over_signed_max},"type":"number"}}}}]}}"#
+    );
+    let decoded_schema_type_first: ElicitationSchema =
+        serde_json::from_str(&schema_type_first).unwrap();
+    let decoded_schema_bounds_first: ElicitationSchema =
+        serde_json::from_str(&schema_bounds_first).unwrap();
+    assert_eq!(decoded_schema_bounds_first, decoded_schema_type_first);
+
+    let int_schema_bounds_first = format!(
+        r#"{{"fields":[{{"name":"bad_int","kind":{{"minimum":{over_signed_max},"type":"integer"}}}}]}}"#
+    );
+    let int_schema_type_first = format!(
+        r#"{{"fields":[{{"name":"bad_int","kind":{{"type":"integer","minimum":{over_signed_max}}}}}]}}"#
+    );
+    assert!(serde_json::from_str::<ElicitationSchema>(&int_schema_bounds_first).is_err());
+    assert!(serde_json::from_str::<ElicitationSchema>(&int_schema_type_first).is_err());
+}

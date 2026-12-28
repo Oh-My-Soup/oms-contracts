@@ -18,6 +18,7 @@ const NON_STRUCTURAL_STRICT_KEYS: &[&str] = &[
     "minItems",
     "maxItems",
     "uniqueItems",
+    "additionalItems",
     "multipleOf",
     "$schema",
     "$id",
@@ -56,6 +57,32 @@ const NON_STRUCTURAL_STRICT_KEYS: &[&str] = &[
 
 const COMBINATOR_KEYS: &[&str] = &["anyOf", "allOf", "oneOf"];
 
+/// Non-validating JSON Schema metadata keywords permitted as siblings when unwrapping
+/// a single-element `allOf` wrapper.
+const PURE_ANNOTATION_KEYS: &[&str] = &[
+    "title",
+    "description",
+    "default",
+    "examples",
+    "$comment",
+    "$schema",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeInference {
+    Infer,
+    Defer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllOfUnwrap {
+    Allow,
+    Forbid,
+}
+
 pub(crate) fn adapt_openai_strict(
     schema: &Value,
     limits: SchemaAdaptLimits,
@@ -67,16 +94,37 @@ pub(crate) fn adapt_openai_strict(
             reason: "root schema must be a JSON object".to_owned(),
         });
     };
-    let sanitized = sanitize_strict_node(root_obj, 0, limits, budget)?;
+    let sanitized = sanitize_strict_node(root_obj, "$", 0, limits, budget)?;
     let enforced = enforce_strict_node(&sanitized, "$", 0, limits, budget)?;
     Ok(Value::Object(enforced))
 }
 
 fn sanitize_strict_node(
     node: &Map<String, Value>,
+    path: &str,
     depth: usize,
     limits: SchemaAdaptLimits,
     budget: &mut SchemaBudget,
+) -> Result<Map<String, Value>, SchemaAdaptError> {
+    sanitize_strict_node_inner(
+        node,
+        path,
+        depth,
+        limits,
+        budget,
+        TypeInference::Infer,
+        AllOfUnwrap::Allow,
+    )
+}
+
+fn sanitize_strict_node_inner(
+    node: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+    limits: SchemaAdaptLimits,
+    budget: &mut SchemaBudget,
+    type_inference: TypeInference,
+    all_of_unwrap: AllOfUnwrap,
 ) -> Result<Map<String, Value>, SchemaAdaptError> {
     if depth > limits.max_depth {
         return Err(SchemaAdaptError::MaxDepthExceeded {
@@ -90,52 +138,100 @@ fn sanitize_strict_node(
             max_depth: limits.max_depth,
         })?;
 
-    if let Some(Value::Array(all_of_items)) = node.get("allOf") {
-        if let [Value::Object(sole)] = all_of_items.as_slice() {
-            let mut merged = sole.clone();
-            for (key, value) in node {
-                if key != "allOf" {
-                    merged.insert(key.clone(), value.clone());
+    if all_of_unwrap == AllOfUnwrap::Allow {
+        if let Some(Value::Array(all_of_items)) = node.get("allOf") {
+            if let [Value::Object(sole)] = all_of_items.as_slice() {
+                let outer_siblings_are_annotations = node
+                    .keys()
+                    .all(|key| key == "allOf" || PURE_ANNOTATION_KEYS.contains(&key.as_str()));
+                if outer_siblings_are_annotations {
+                    let mut merged = sole.clone();
+                    for (key, value) in node {
+                        if key != "allOf" {
+                            merged.insert(key.clone(), value.clone());
+                        }
+                    }
+                    return sanitize_strict_node_inner(
+                        &merged,
+                        path,
+                        next_depth,
+                        limits,
+                        budget,
+                        type_inference,
+                        all_of_unwrap,
+                    );
                 }
             }
-            return sanitize_strict_node(&merged, next_depth, limits, budget);
         }
     }
 
     if let Some(Value::Array(type_items)) = node.get("type") {
+        if node.contains_key("allOf") {
+            return Err(SchemaAdaptError::UnrepresentableStrictNode {
+                path: path.to_owned(),
+                reason:
+                    "`allOf` combined with a `type` array is not supported in OpenAI strict mode"
+                        .to_owned(),
+            });
+        }
+        if type_items.is_empty() {
+            return Err(SchemaAdaptError::UnrepresentableStrictNode {
+                path: path.to_owned(),
+                reason: "empty `type` array is not representable in OpenAI strict mode".to_owned(),
+            });
+        }
         let mut without_type = node.clone();
         without_type.remove("type");
         let had_nullable = without_type.remove("nullable") == Some(Value::Bool(true));
         let mut type_variants: Vec<&str> = Vec::new();
         for entry in type_items {
-            if let Some(type_name) = entry.as_str() {
-                if !type_variants.contains(&type_name) {
-                    type_variants.push(type_name);
-                }
+            let Some(type_name) = entry.as_str() else {
+                return Err(SchemaAdaptError::UnrepresentableStrictNode {
+                    path: path.to_owned(),
+                    reason: "`type` array entries must be JSON strings".to_owned(),
+                });
+            };
+            if !type_variants.contains(&type_name) {
+                type_variants.push(type_name);
             }
         }
         if had_nullable && !type_variants.contains(&"null") {
             type_variants.push("null");
         }
-        let mut sanitized_base = sanitize_strict_node(&without_type, next_depth, limits, budget)?;
-        if type_variants.is_empty() {
-            return Ok(sanitized_base);
+        if !type_variants.contains(&"object") {
+            without_type.remove("properties");
+            without_type.remove("required");
+            without_type.remove("additionalProperties");
         }
+        if !type_variants.contains(&"array") {
+            without_type.remove("items");
+            without_type.remove("prefixItems");
+            without_type.remove("additionalItems");
+        }
+        let mut sanitized_base = sanitize_strict_node_inner(
+            &without_type,
+            path,
+            next_depth,
+            limits,
+            budget,
+            TypeInference::Defer,
+            AllOfUnwrap::Forbid,
+        )?;
         let hoisted_description = sanitized_base.remove("description");
         let mut variants = Vec::with_capacity(type_variants.len());
         for variant_type in type_variants {
             let mut branch = sanitized_base.clone();
             branch.insert("type".to_owned(), Value::String(variant_type.to_owned()));
-            if variant_type != "object" {
-                branch.remove("properties");
-                branch.remove("required");
-                branch.remove("additionalProperties");
-            }
-            if variant_type != "array" {
-                branch.remove("items");
-                branch.remove("prefixItems");
-            }
-            let sanitized_branch = sanitize_strict_node(&branch, next_depth, limits, budget)?;
+            strip_foreign_structural_keys(&mut branch, variant_type);
+            let sanitized_branch = sanitize_strict_node_inner(
+                &branch,
+                path,
+                next_depth,
+                limits,
+                budget,
+                TypeInference::Infer,
+                AllOfUnwrap::Forbid,
+            )?;
             variants.push(Value::Object(sanitized_branch));
         }
         if variants.len() == 1 {
@@ -154,6 +250,8 @@ fn sanitize_strict_node(
         return Ok(union);
     }
 
+    let explicit_scalar_type = node.get("type").and_then(Value::as_str);
+
     let mut sanitized = Map::new();
     for (key, value) in node {
         if NON_STRUCTURAL_STRICT_KEYS.contains(&key.as_str())
@@ -161,6 +259,7 @@ fn sanitize_strict_node(
             || key == "const"
             || key == "nullable"
             || key == "additionalProperties"
+            || explicit_scalar_type.is_some_and(|scalar| is_foreign_structural_key(key, scalar))
         {
             continue;
         }
@@ -169,9 +268,10 @@ fn sanitize_strict_node(
             if let Some(props) = value.as_object() {
                 let mut clean_props = Map::new();
                 for (prop_name, prop_schema) in props {
+                    let prop_path = format!("{path}.properties.{prop_name}");
                     let clean_prop = match prop_schema.as_object() {
                         Some(prop_obj) => Value::Object(sanitize_strict_node(
-                            prop_obj, next_depth, limits, budget,
+                            prop_obj, &prop_path, next_depth, limits, budget,
                         )?),
                         None => prop_schema.clone(),
                     };
@@ -183,16 +283,26 @@ fn sanitize_strict_node(
         }
 
         if key == "items" {
+            let items_path = format!("{path}.items");
             let clean_items = match value {
-                Value::Object(item_obj) => {
-                    Value::Object(sanitize_strict_node(item_obj, next_depth, limits, budget)?)
-                }
+                Value::Object(item_obj) => Value::Object(sanitize_strict_node(
+                    item_obj,
+                    &items_path,
+                    next_depth,
+                    limits,
+                    budget,
+                )?),
                 Value::Array(tuple_items) => {
                     let mut out = Vec::with_capacity(tuple_items.len());
-                    for entry in tuple_items {
+                    for (index, entry) in tuple_items.iter().enumerate() {
+                        let entry_path = format!("{items_path}[{index}]");
                         let clean = match entry.as_object() {
                             Some(entry_obj) => Value::Object(sanitize_strict_node(
-                                entry_obj, next_depth, limits, budget,
+                                entry_obj,
+                                &entry_path,
+                                next_depth,
+                                limits,
+                                budget,
                             )?),
                             None => entry.clone(),
                         };
@@ -209,10 +319,15 @@ fn sanitize_strict_node(
         if key == "prefixItems" || COMBINATOR_KEYS.contains(&key.as_str()) {
             if let Some(entries) = value.as_array() {
                 let mut out = Vec::with_capacity(entries.len());
-                for entry in entries {
+                for (index, entry) in entries.iter().enumerate() {
+                    let entry_path = format!("{path}.{key}[{index}]");
                     let clean = match entry.as_object() {
                         Some(entry_obj) => Value::Object(sanitize_strict_node(
-                            entry_obj, next_depth, limits, budget,
+                            entry_obj,
+                            &entry_path,
+                            next_depth,
+                            limits,
+                            budget,
                         )?),
                         None => entry.clone(),
                     };
@@ -240,34 +355,56 @@ fn sanitize_strict_node(
     }
 
     if let Some(const_val) = node.get("const") {
-        let mut enum_values = match sanitized.get("enum") {
-            Some(Value::Array(existing)) => existing.clone(),
-            _ => Vec::new(),
-        };
-        if !enum_values.iter().any(|existing| existing == const_val) {
-            enum_values.push(const_val.clone());
+        if let Some(existing_enum) = sanitized.get("enum") {
+            let Some(existing_values) = existing_enum.as_array() else {
+                return Err(SchemaAdaptError::UnrepresentableStrictNode {
+                    path: path.to_owned(),
+                    reason: "`enum` must be a JSON array when combined with `const`".to_owned(),
+                });
+            };
+            if !existing_values
+                .iter()
+                .any(|existing| json_schema_values_equal(existing, const_val))
+            {
+                return Err(SchemaAdaptError::UnrepresentableStrictNode {
+                    path: path.to_owned(),
+                    reason: "`const` value is excluded by existing `enum`".to_owned(),
+                });
+            }
         }
-        sanitized.insert("enum".to_owned(), Value::Array(enum_values));
+        sanitized.insert("enum".to_owned(), Value::Array(vec![const_val.clone()]));
     }
 
-    if let Some(Value::String(scalar_type)) = node.get("type") {
-        sanitized.insert("type".to_owned(), Value::String(scalar_type.clone()));
+    if let Some(scalar_type) = explicit_scalar_type {
+        sanitized.insert("type".to_owned(), Value::String(scalar_type.to_owned()));
+        strip_foreign_structural_keys(&mut sanitized, scalar_type);
     }
 
-    if !sanitized.contains_key("type") && sanitized.get("properties").is_some_and(Value::is_object)
-    {
-        sanitized.insert("type".to_owned(), Value::String("object".to_owned()));
-    }
+    if type_inference == TypeInference::Infer {
+        if !sanitized.contains_key("type") {
+            if let Some(inferred) = infer_primitive_type_from_enum(&sanitized) {
+                sanitized.insert("type".to_owned(), Value::String(inferred.to_owned()));
+            }
+        }
 
-    if !sanitized.contains_key("type")
-        && (sanitized.contains_key("items") || sanitized.contains_key("prefixItems"))
-    {
-        sanitized.insert("type".to_owned(), Value::String("array".to_owned()));
-    }
+        if !sanitized.contains_key("type")
+            && sanitized.get("properties").is_some_and(Value::is_object)
+        {
+            sanitized.insert("type".to_owned(), Value::String("object".to_owned()));
+        }
 
-    if !sanitized.contains_key("type") {
-        if let Some(inferred) = infer_primitive_type_from_enum(&sanitized) {
-            sanitized.insert("type".to_owned(), Value::String(inferred.to_owned()));
+        if !sanitized.contains_key("type")
+            && (sanitized.contains_key("items") || sanitized.contains_key("prefixItems"))
+        {
+            sanitized.insert("type".to_owned(), Value::String("array".to_owned()));
+        }
+
+        if let Some(final_type) = sanitized
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            strip_foreign_structural_keys(&mut sanitized, &final_type);
         }
     }
 
@@ -298,6 +435,14 @@ fn enforce_strict_node(
         })?;
 
     let mut result = node.clone();
+
+    if let Some(scalar_type) = result
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        strip_foreign_structural_keys(&mut result, &scalar_type);
+    }
 
     if result.get("type").and_then(Value::as_str) == Some("object") {
         result.insert("additionalProperties".to_owned(), Value::Bool(false));
@@ -359,7 +504,7 @@ fn enforce_strict_node(
     if result.contains_key("allOf") {
         return Err(SchemaAdaptError::UnrepresentableStrictNode {
             path: path.to_owned(),
-            reason: "multi-element or empty `allOf` is not supported in OpenAI strict mode"
+            reason: "`allOf` with sibling validation keywords, multiple branches, or empty branches is not supported in OpenAI strict mode"
                 .to_owned(),
         });
     }
@@ -515,6 +660,133 @@ fn is_pure_any_of_node(value: &Value) -> bool {
 fn is_pure_any_of_map(map: &Map<String, Value>) -> bool {
     map.get("anyOf").is_some_and(Value::is_array)
         && map.keys().all(|key| key == "anyOf" || key == "description")
+}
+
+fn is_foreign_structural_key(key: &str, scalar_type: &str) -> bool {
+    let is_object_only = matches!(key, "properties" | "required" | "additionalProperties");
+    let is_array_only = matches!(key, "items" | "prefixItems" | "additionalItems");
+    (is_object_only && scalar_type != "object") || (is_array_only && scalar_type != "array")
+}
+
+fn strip_foreign_structural_keys(map: &mut Map<String, Value>, scalar_type: &str) {
+    if scalar_type != "object" {
+        map.remove("properties");
+        map.remove("required");
+        map.remove("additionalProperties");
+    }
+    if scalar_type != "array" {
+        map.remove("items");
+        map.remove("prefixItems");
+        map.remove("additionalItems");
+    }
+}
+
+enum ExactJsonNumber {
+    Int(i128),
+    Float(f64),
+}
+
+fn classify_json_number(number: &serde_json::Number) -> Option<ExactJsonNumber> {
+    if let Some(signed) = number.as_i64() {
+        return Some(ExactJsonNumber::Int(i128::from(signed)));
+    }
+    if let Some(unsigned) = number.as_u64() {
+        return Some(ExactJsonNumber::Int(i128::from(unsigned)));
+    }
+    number.as_f64().map(ExactJsonNumber::Float)
+}
+
+fn canonical_finite_f64_bits(value: f64) -> Option<u64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let bits = value.to_bits();
+    if bits == (-0.0_f64).to_bits() {
+        Some(0)
+    } else {
+        Some(bits)
+    }
+}
+
+fn f64_as_exact_i128(value: f64) -> Option<i128> {
+    if !value.is_finite() {
+        return None;
+    }
+    let bits = value.to_bits();
+    let is_negative = (bits >> 63) != 0;
+    let raw_exp = (bits >> 52) & 0x7FF;
+    let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+
+    if raw_exp == 0 {
+        return (frac == 0).then_some(0);
+    }
+    if raw_exp < 1023 {
+        return None;
+    }
+
+    let mantissa = (1_u64 << 52) | frac;
+    let magnitude = if raw_exp < 1075 {
+        let frac_bits = 1075_u64.checked_sub(raw_exp)?;
+        let mask = (1_u64 << frac_bits).checked_sub(1)?;
+        if (mantissa & mask) != 0 {
+            return None;
+        }
+        i128::from(mantissa >> frac_bits)
+    } else {
+        let shift = raw_exp.checked_sub(1075)?;
+        if shift > 74 {
+            return None;
+        }
+        i128::from(mantissa) << shift
+    };
+
+    if is_negative {
+        magnitude.checked_neg()
+    } else {
+        Some(magnitude)
+    }
+}
+
+fn json_schema_numbers_equal(lhs: &serde_json::Number, rhs: &serde_json::Number) -> bool {
+    match (classify_json_number(lhs), classify_json_number(rhs)) {
+        (Some(ExactJsonNumber::Int(left_int)), Some(ExactJsonNumber::Int(right_int))) => {
+            left_int == right_int
+        }
+        (Some(ExactJsonNumber::Float(left_flt)), Some(ExactJsonNumber::Float(right_flt))) => {
+            canonical_finite_f64_bits(left_flt)
+                .is_some_and(|left_bits| canonical_finite_f64_bits(right_flt) == Some(left_bits))
+        }
+        (Some(ExactJsonNumber::Int(int_val)), Some(ExactJsonNumber::Float(flt_val)))
+        | (Some(ExactJsonNumber::Float(flt_val)), Some(ExactJsonNumber::Int(int_val))) => {
+            f64_as_exact_i128(flt_val) == Some(int_val)
+        }
+        _ => false,
+    }
+}
+
+/// JSON Schema §4.2.2 mathematical equality across primitive, numeric, array, and object values.
+fn json_schema_values_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(lhs), Value::Bool(rhs)) => lhs == rhs,
+        (Value::String(lhs), Value::String(rhs)) => lhs == rhs,
+        (Value::Number(lhs), Value::Number(rhs)) => json_schema_numbers_equal(lhs, rhs),
+        (Value::Array(lhs), Value::Array(rhs)) => {
+            lhs.len() == rhs.len()
+                && lhs
+                    .iter()
+                    .zip(rhs.iter())
+                    .all(|(left_item, right_item)| json_schema_values_equal(left_item, right_item))
+        }
+        (Value::Object(lhs), Value::Object(rhs)) => {
+            lhs.len() == rhs.len()
+                && lhs.iter().all(|(key, left_val)| {
+                    rhs.get(key)
+                        .is_some_and(|right_val| json_schema_values_equal(left_val, right_val))
+                })
+        }
+        _ => false,
+    }
 }
 
 fn infer_primitive_type_from_enum(map: &Map<String, Value>) -> Option<&'static str> {

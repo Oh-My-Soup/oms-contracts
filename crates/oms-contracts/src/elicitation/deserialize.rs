@@ -315,6 +315,12 @@ impl<'de> Visitor<'de> for FieldKindSeed<'_> {
                                     minimum_int = Some(Some(val));
                                     minimum_num = Some(serde_json::Number::from(val).as_f64());
                                 }
+                                Some(NumberOrInt::Uint(val)) => {
+                                    minimum_num = Some(serde_json::Number::from(val).as_f64());
+                                    if let Ok(signed) = i64::try_from(val) {
+                                        minimum_int = Some(Some(signed));
+                                    }
+                                }
                                 Some(NumberOrInt::Float(val)) => {
                                     minimum_num = Some(Some(val));
                                 }
@@ -337,6 +343,12 @@ impl<'de> Visitor<'de> for FieldKindSeed<'_> {
                                 Some(NumberOrInt::Int(val)) => {
                                     maximum_int = Some(Some(val));
                                     maximum_num = Some(serde_json::Number::from(val).as_f64());
+                                }
+                                Some(NumberOrInt::Uint(val)) => {
+                                    maximum_num = Some(serde_json::Number::from(val).as_f64());
+                                    if let Ok(signed) = i64::try_from(val) {
+                                        maximum_int = Some(Some(signed));
+                                    }
                                 }
                                 Some(NumberOrInt::Float(val)) => {
                                     maximum_num = Some(Some(val));
@@ -436,6 +448,7 @@ impl<'de> Visitor<'de> for FieldKindSeed<'_> {
                     None | Some(BoundedDefaultValue::Null) => None,
                     Some(BoundedDefaultValue::Float(val)) => Some(val),
                     Some(BoundedDefaultValue::Int(val)) => serde_json::Number::from(val).as_f64(),
+                    Some(BoundedDefaultValue::Uint(val)) => serde_json::Number::from(val).as_f64(),
                     Some(_) => {
                         return Err(de::Error::custom(
                             "invalid `default` type for `number` field",
@@ -465,6 +478,10 @@ impl<'de> Visitor<'de> for FieldKindSeed<'_> {
                 let default = match default_val {
                     None | Some(BoundedDefaultValue::Null) => None,
                     Some(BoundedDefaultValue::Int(val)) => Some(val),
+                    Some(BoundedDefaultValue::Uint(val)) => Some(
+                        i64::try_from(val)
+                            .map_err(|_| de::Error::custom("default integer out of i64 range"))?,
+                    ),
                     Some(_) => {
                         return Err(de::Error::custom(
                             "invalid `default` type for `integer` field",
@@ -581,6 +598,7 @@ enum BoundedDefaultValue {
     String(String),
     Float(f64),
     Int(i64),
+    Uint(u64),
     Bool(bool),
     StringList(Vec<String>),
 }
@@ -621,13 +639,8 @@ impl<'de> Visitor<'de> for BoundedDefaultSeed {
         Ok(BoundedDefaultValue::Int(v))
     }
 
-    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        i64::try_from(v)
-            .map(BoundedDefaultValue::Int)
-            .map_err(|_| de::Error::custom("default integer out of i64 range"))
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(BoundedDefaultValue::Uint(v))
     }
 
     fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
@@ -662,6 +675,7 @@ impl<'de> Visitor<'de> for BoundedDefaultSeed {
 
 enum NumberOrInt {
     Int(i64),
+    Uint(u64),
     Float(f64),
 }
 
@@ -683,13 +697,8 @@ impl<'de> Deserialize<'de> for NumberOrInt {
                 Ok(NumberOrInt::Int(v))
             }
 
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                i64::try_from(v)
-                    .map(NumberOrInt::Int)
-                    .map_err(|_| de::Error::custom("integer bound out of i64 range"))
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(NumberOrInt::Uint(v))
             }
 
             fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {

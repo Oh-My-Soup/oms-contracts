@@ -15,9 +15,10 @@ fn dereference_inlines_local_defs_merges_siblings_and_strips_defs() {
             "Target": {
                 "type": "object",
                 "properties": {
-                    "path": { "$ref": "#/$defs/FilePath", "description": "Override path description" }
+                    "path": { "$ref": "#/$defs/FilePath", "description": "Override path description" },
+                    "constrained": { "$ref": "#/$defs/FilePath", "minLength": 4 }
                 },
-                "required": ["path"]
+                "required": ["path", "constrained"]
             }
         },
         "type": "object",
@@ -30,6 +31,7 @@ fn dereference_inlines_local_defs_merges_siblings_and_strips_defs() {
 
     let dereferenced = dereference_json_schema(&schema).unwrap();
     assert!(dereferenced.get("$defs").is_none());
+    // Pure annotation siblings (`description`) merge onto the inlined target without widening.
     assert_eq!(
         dereferenced["properties"]["target"]["properties"]["path"]["type"],
         json!("string")
@@ -38,8 +40,215 @@ fn dereference_inlines_local_defs_merges_siblings_and_strips_defs() {
         dereferenced["properties"]["target"]["properties"]["path"]["description"],
         json!("Override path description")
     );
+    // Validation siblings (`minLength`) combine conjunctively with the `$ref` target via `allOf`.
+    assert_eq!(
+        dereferenced["properties"]["target"]["properties"]["constrained"],
+        json!({
+            "allOf": [
+                { "type": "string", "description": "Default path description" },
+                { "minLength": 4 }
+            ]
+        })
+    );
     // A literal property named "$ref" inside `properties` is preserved verbatim.
     assert_eq!(dereferenced["properties"]["$ref"]["type"], json!("string"));
+}
+
+#[test]
+fn dereference_preserves_conjunctive_ref_validation_siblings_via_all_of_and_strict_fails_closed() {
+    // Conflicting validation sibling (`type: string` vs `type: number`) MUST NOT overwrite target.
+    let conflicting_type = json!({
+        "$defs": {
+            "TextValue": {
+                "type": "string",
+                "minLength": 1
+            }
+        },
+        "type": "object",
+        "properties": {
+            "impossible": {
+                "$ref": "#/$defs/TextValue",
+                "type": "number"
+            }
+        },
+        "required": ["impossible"]
+    });
+
+    let dereferenced = dereference_json_schema(&conflicting_type).unwrap();
+    assert_eq!(
+        dereferenced["properties"]["impossible"],
+        json!({
+            "allOf": [
+                { "type": "string", "minLength": 1 },
+                { "type": "number" }
+            ]
+        })
+    );
+    assert!(matches!(
+        adapt_tool_schema(&conflicting_type, SchemaTarget::OpenAiStrict),
+        Err(SchemaAdaptError::UnrepresentableStrictNode { .. })
+    ));
+
+    // Overlapping object validation siblings MUST preserve both referenced and sibling constraints.
+    let overlapping_object = json!({
+        "$defs": {
+            "BaseObj": {
+                "type": "object",
+                "properties": {
+                    "alpha": { "type": "string" }
+                },
+                "required": ["alpha"]
+            }
+        },
+        "type": "object",
+        "properties": {
+            "combined": {
+                "$ref": "#/$defs/BaseObj",
+                "properties": {
+                    "beta": { "type": "integer" }
+                },
+                "required": ["beta"]
+            }
+        },
+        "required": ["combined"]
+    });
+
+    let dereferenced_obj = dereference_json_schema(&overlapping_object).unwrap();
+    assert_eq!(
+        dereferenced_obj["properties"]["combined"],
+        json!({
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": { "alpha": { "type": "string" } },
+                    "required": ["alpha"]
+                },
+                {
+                    "properties": { "beta": { "type": "integer" } },
+                    "required": ["beta"]
+                }
+            ]
+        })
+    );
+    assert!(matches!(
+        adapt_tool_schema(&overlapping_object, SchemaTarget::OpenAiStrict),
+        Err(SchemaAdaptError::UnrepresentableStrictNode { .. })
+    ));
+
+    // Pure annotation siblings on `$ref` remain representable in OpenAI strict mode.
+    let annotation_only = json!({
+        "$defs": {
+            "FilePath": {
+                "type": "string",
+                "description": "Default path"
+            }
+        },
+        "type": "object",
+        "properties": {
+            "path": {
+                "$ref": "#/$defs/FilePath",
+                "description": "Specific path"
+            }
+        },
+        "required": ["path"]
+    });
+    let adapted = adapt_tool_schema(&annotation_only, SchemaTarget::OpenAiStrict).unwrap();
+    assert_eq!(
+        adapted["properties"]["path"],
+        json!({
+            "type": "string",
+            "description": "Specific path"
+        })
+    );
+
+    // Single-element `allOf` with conflicting outer validation keywords (scalar `type`,
+    // `type` arrays, Draft-07 `$ref`-in-`allOf`, and empty `type: []`) MUST all fail closed.
+    for conflicting_all_of in [
+        json!({
+            "type": "object",
+            "properties": {
+                "bad": {
+                    "type": "number",
+                    "allOf": [{ "type": "string" }]
+                }
+            },
+            "required": ["bad"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "bad": {
+                    "type": ["string", "null"],
+                    "allOf": [{ "type": "number" }]
+                }
+            },
+            "required": ["bad"]
+        }),
+        json!({
+            "$defs": {
+                "Num": { "type": "number" }
+            },
+            "type": "object",
+            "properties": {
+                "bad": {
+                    "type": ["string", "null"],
+                    "allOf": [{ "$ref": "#/$defs/Num" }]
+                }
+            },
+            "required": ["bad"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "bad": {
+                    "type": ["string"],
+                    "allOf": [{ "type": "integer" }]
+                }
+            },
+            "required": ["bad"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "bad": {
+                    "type": ["string", "null"],
+                    "allOf": [{
+                        "type": "object",
+                        "properties": { "alpha": { "type": "string" } },
+                        "required": ["alpha"]
+                    }]
+                }
+            },
+            "required": ["bad"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "bad": {
+                    "type": [],
+                    "allOf": [{ "type": "string" }]
+                }
+            },
+            "required": ["bad"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "bad": {
+                    "type": []
+                }
+            },
+            "required": ["bad"]
+        }),
+    ] {
+        assert!(
+            matches!(
+                adapt_tool_schema(&conflicting_all_of, SchemaTarget::OpenAiStrict),
+                Err(SchemaAdaptError::UnrepresentableStrictNode { .. })
+            ),
+            "expected strict fail-closed rejection for conflicting type/allOf: {conflicting_all_of}"
+        );
+    }
 }
 
 #[test]
@@ -483,4 +692,272 @@ fn gemini_vertex_and_ollama_handle_min_max_properties_multi_type_keywords_and_nu
         adapt_tool_schema_with_limits(&array_depth_schema, SchemaTarget::Gemini, tight),
         Err(SchemaAdaptError::MaxDepthExceeded { max_depth: 4 })
     ));
+}
+
+#[test]
+fn openai_strict_intersects_const_with_existing_enum_and_fails_closed_on_conflict() {
+    let compatible = json!({
+        "type": "object",
+        "properties": {
+            "typed_match": {
+                "type": "string",
+                "enum": ["alpha", "beta"],
+                "const": "alpha"
+            },
+            "inferred_match": {
+                "enum": ["alpha", 1],
+                "const": "alpha"
+            },
+            "float_enum_int_const": {
+                "type": "number",
+                "enum": [1.0, 2.0],
+                "const": 1
+            },
+            "int_enum_float_const": {
+                "type": "number",
+                "enum": [1, 2],
+                "const": 1.0
+            },
+            "zero_neg_zero": {
+                "type": "number",
+                "enum": [0, 1],
+                "const": -0.0
+            },
+            "nested_numeric_struct": {
+                "type": "array",
+                "items": { "type": "number" },
+                "enum": [[1.0, 0], [2.0, 3]],
+                "const": [1, -0.0]
+            },
+            "nested_object_numeric": {
+                "type": "object",
+                "properties": { "count": { "type": "number" } },
+                "required": ["count"],
+                "enum": [{ "count": 1.0 }, { "count": 2.0 }],
+                "const": { "count": 1 }
+            }
+        },
+        "required": [
+            "typed_match",
+            "inferred_match",
+            "float_enum_int_const",
+            "int_enum_float_const",
+            "zero_neg_zero",
+            "nested_numeric_struct",
+            "nested_object_numeric"
+        ]
+    });
+
+    let adapted = adapt_tool_schema(&compatible, SchemaTarget::OpenAiStrict).unwrap();
+    assert_eq!(
+        adapted["properties"]["typed_match"],
+        json!({ "type": "string", "enum": ["alpha"] })
+    );
+    assert_eq!(
+        adapted["properties"]["inferred_match"],
+        json!({ "type": "string", "enum": ["alpha"] })
+    );
+    assert_eq!(
+        adapted["properties"]["float_enum_int_const"],
+        json!({ "type": "number", "enum": [1] })
+    );
+    assert_eq!(
+        adapted["properties"]["int_enum_float_const"],
+        json!({ "type": "number", "enum": [1.0] })
+    );
+    assert_eq!(
+        adapted["properties"]["zero_neg_zero"],
+        json!({ "type": "number", "enum": [-0.0] })
+    );
+    assert_eq!(
+        adapted["properties"]["nested_numeric_struct"]["enum"],
+        json!([[1, -0.0]])
+    );
+    assert_eq!(
+        adapted["properties"]["nested_object_numeric"]["enum"],
+        json!([{ "count": 1 }])
+    );
+
+    for conflicting in [
+        json!({
+            "type": "object",
+            "properties": {
+                "mismatch": {
+                    "type": "string",
+                    "enum": ["alpha", "beta"],
+                    "const": "gamma"
+                }
+            },
+            "required": ["mismatch"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "precision_boundary_mismatch": {
+                    "type": "number",
+                    "enum": [9_007_199_254_740_992.0_f64],
+                    "const": 9_007_199_254_740_993_u64
+                }
+            },
+            "required": ["precision_boundary_mismatch"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "u64_max_vs_pow2_64_mismatch": {
+                    "type": "number",
+                    "enum": [18_446_744_073_709_551_616.0_f64],
+                    "const": u64::MAX
+                }
+            },
+            "required": ["u64_max_vs_pow2_64_mismatch"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "empty_enum": {
+                    "type": "string",
+                    "enum": [],
+                    "const": "alpha"
+                }
+            },
+            "required": ["empty_enum"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "nullable_mismatch": {
+                    "type": ["string", "null"],
+                    "enum": ["alpha", "beta"],
+                    "const": "gamma"
+                }
+            },
+            "required": ["nullable_mismatch"]
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "malformed_enum": {
+                    "type": "string",
+                    "enum": "alpha",
+                    "const": "alpha"
+                }
+            },
+            "required": ["malformed_enum"]
+        }),
+    ] {
+        assert!(
+            matches!(
+                adapt_tool_schema(&conflicting, SchemaTarget::OpenAiStrict),
+                Err(SchemaAdaptError::UnrepresentableStrictNode { .. })
+            ),
+            "expected strict fail-closed rejection for conflicting const/enum: {conflicting}"
+        );
+    }
+}
+
+#[test]
+fn openai_strict_strips_type_foreign_structural_keywords_on_scalar_and_typed_nodes() {
+    let schema = json!({
+        "type": "object",
+        "items": { "type": "string" },
+        "prefixItems": [{ "type": "integer" }],
+        "properties": {
+            "scalar_string": {
+                "type": "string",
+                "items": { "type": "string" },
+                "prefixItems": [{ "type": "boolean" }],
+                "additionalItems": false,
+                "properties": { "ignored": { "type": "integer" } },
+                "required": ["ignored"],
+                "additionalProperties": true
+            },
+            "scalar_integer": {
+                "type": "integer",
+                "properties": { "ignored": { "type": "string" } },
+                "required": ["ignored"],
+                "items": { "type": "integer" }
+            },
+            "nullable_string": {
+                "type": "string",
+                "nullable": true,
+                "items": { "type": "string" },
+                "properties": { "ignored": { "type": "string" } }
+            },
+            "clean_array": {
+                "type": "array",
+                "items": { "type": "string" },
+                "additionalItems": false,
+                "properties": { "ignored": { "type": "string" } },
+                "required": ["ignored"],
+                "additionalProperties": false
+            },
+            "clean_object": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"],
+                "items": { "type": "number" },
+                "prefixItems": [{ "type": "string" }]
+            },
+            "hybrid_union": {
+                "type": ["array", "object"],
+                "items": { "type": "integer" },
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }
+        },
+        "required": [
+            "scalar_string",
+            "scalar_integer",
+            "nullable_string",
+            "clean_array",
+            "clean_object",
+            "hybrid_union"
+        ]
+    });
+
+    let adapted = adapt_tool_schema(&schema, SchemaTarget::OpenAiStrict).unwrap();
+    assert!(adapted.get("items").is_none());
+    assert!(adapted.get("prefixItems").is_none());
+    assert_eq!(adapted["additionalProperties"], json!(false));
+
+    assert_eq!(
+        adapted["properties"]["scalar_string"],
+        json!({ "type": "string" })
+    );
+    assert_eq!(
+        adapted["properties"]["scalar_integer"],
+        json!({ "type": "integer" })
+    );
+    assert_eq!(
+        adapted["properties"]["nullable_string"],
+        json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] })
+    );
+    assert_eq!(
+        adapted["properties"]["clean_array"],
+        json!({ "type": "array", "items": { "type": "string" } })
+    );
+    assert_eq!(
+        adapted["properties"]["clean_object"],
+        json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "required": ["name"],
+            "additionalProperties": false
+        })
+    );
+    assert_eq!(
+        adapted["properties"]["hybrid_union"],
+        json!({
+            "anyOf": [
+                { "type": "array", "items": { "type": "integer" } },
+                {
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }
+            ]
+        })
+    );
 }
