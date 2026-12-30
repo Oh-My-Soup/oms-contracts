@@ -2,25 +2,34 @@
 //! (RFC-0001 §4.1, §4.3, §4.4).
 
 mod host_fs;
+mod http_broker;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, BlobRef, BranchId, CanonicalMessage, CapabilitySpec,
-    ConflictFootprint, ContentDigest, ExecutionContextScope, HttpBrokerRequest, HttpBrokerResponse,
-    JournalEntry, LogicalCallId, MiddlewareProposal, ModuleIdentity, ProjectionConstraints,
-    PromptContribution, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
-    ProviderTurnResult, RetentionRecord, SessionHeader, SessionId, StorageFence, ToolDescriptor,
-    ToolInvocation, ToolOutput, ToolProgressUpdate, TrajectoryEvent,
+    ConflictFootprint, ContentDigest, ExecutionContextScope, JournalEntry, LogicalCallId,
+    MiddlewareProposal, ModuleIdentity, ProjectionConstraints, PromptContribution, ProviderEvent,
+    ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, RetentionRecord,
+    SessionHeader, SessionId, StorageFence, ToolDescriptor, ToolInvocation, ToolOutput,
+    ToolProgressUpdate, TrajectoryEvent,
 };
 use tokio::sync::{mpsc, watch};
 
-pub use self::host_fs::{
-    HostFsDirEntry, HostFsEntryKind, HostFsGlobEntry, HostFsGlobRequest, HostFsGlobResponse,
-    HostFsGrepMatch, HostFsGrepRequest, HostFsGrepResponse, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, HostFsRemoveRequest, HostFsRenameRequest,
-    HostFsStatRequest, HostFsStatResponse, HostFsWriteRequest, HostFsWriteResponse,
+pub use self::{
+    host_fs::{
+        HostFsDirEntry, HostFsEntryKind, HostFsGlobEntry, HostFsGlobRequest, HostFsGlobResponse,
+        HostFsGrepMatch, HostFsGrepRequest, HostFsGrepResponse, HostFsListRequest,
+        HostFsListResponse, HostFsReadRequest, HostFsReadResponse, HostFsRemoveRequest,
+        HostFsRenameRequest, HostFsStatRequest, HostFsStatResponse, HostFsWriteRequest,
+        HostFsWriteResponse,
+    },
+    http_broker::{
+        HttpBrokerStreamResponse, HttpCredentialBroker, PinnedHttpBodyStream, PinnedHttpBodyWriter,
+        PinnedHttpResponseHead, PinnedHttpResponseStream, PinnedHttpStreamChunk,
+        PinnedHttpStreamError, PinnedHttpStreamFrame,
+    },
 };
 use crate::error::SdkError;
 
@@ -581,72 +590,6 @@ impl HostCapProxy for DenyAllHostCapProxy {
     }
 }
 
-/// Streaming HTTP response returned by [`HttpCredentialBroker::execute_http_stream`].
-///
-/// Response status and headers are returned immediately once the upstream server responds,
-/// while body chunks arrive incrementally over [`Self::chunks`].
-#[derive(Debug)]
-pub struct HttpBrokerStreamResponse {
-    pub status: u16,
-    pub headers: BTreeMap<String, String>,
-    pub final_url: String,
-    pub redirect_count: u8,
-    pub chunks: mpsc::Receiver<Result<Vec<u8>, SdkError>>,
-}
-
-/// Host HTTP & Credential Broker boundary (RFC-0001 §4.3, R19, B5).
-///
-/// Injects credentials from opaque [`oms_contracts::SecretHandleId`] at the transport
-/// boundary and enforces [`oms_contracts::RedirectPolicy`] reauthorization on every hop.
-#[async_trait]
-pub trait HttpCredentialBroker: Send + Sync {
-    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError>;
-
-    /// Execute an authorized HTTP request pinned to pre-validated socket addresses so the
-    /// transport connects strictly to those addresses without performing an unguarded OS DNS
-    /// lookup (preventing DNS-rebinding SSRF, `CS-34`).
-    ///
-    /// The default implementation always fails closed with [`SdkError::CapabilityDenied`], also for
-    /// an empty address list, so brokers that cannot enforce socket-address pinning never silently
-    /// fall back to unpinned OS DNS resolution.
-    async fn execute_http_pinned(
-        &self,
-        _req: HttpBrokerRequest,
-        _pinned_addrs: &[std::net::SocketAddr],
-    ) -> Result<HttpBrokerResponse, SdkError> {
-        Err(SdkError::CapabilityDenied(
-            "execute_http_pinned is not supported by this HttpCredentialBroker".into(),
-        ))
-    }
-
-    /// Execute an authorized HTTP request and stream response body chunks incrementally.
-    ///
-    /// Default implementation delegates to [`Self::execute_http`] for backwards compatibility
-    /// with buffered mock/RPC brokers; streaming-capable brokers override this to yield
-    /// chunks as they arrive over the wire.
-    async fn execute_http_stream(
-        &self,
-        req: HttpBrokerRequest,
-    ) -> Result<HttpBrokerStreamResponse, SdkError> {
-        let resp = self.execute_http(req).await?;
-        let (tx, rx) = mpsc::channel(1);
-        if !resp.body.is_empty() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the receiver is still held by this function, so the send cannot fail"
-            )]
-            let _ = tx.send(Ok(resp.body)).await;
-        }
-        Ok(HttpBrokerStreamResponse {
-            status: resp.status,
-            headers: resp.headers,
-            final_url: resp.final_url,
-            redirect_count: resp.redirect_count,
-            chunks: rx,
-        })
-    }
-}
-
 /// Trusted user approval UI channel strictly separated from ordinary Slot 6 frontends
 /// (RFC-0001 §4.3, §4.4 Slot 6, R16).
 #[async_trait]
@@ -846,61 +789,5 @@ mod tests {
             }
             other => panic!("expected InvalidArgument naming sampling fields, got {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn default_http_broker_execute_http_pinned_never_sends_an_unpinned_request() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use oms_contracts::RedirectPolicy;
-
-        struct StubBroker {
-            calls: AtomicUsize,
-        }
-
-        #[async_trait]
-        impl HttpCredentialBroker for StubBroker {
-            async fn execute_http(
-                &self,
-                req: HttpBrokerRequest,
-            ) -> Result<HttpBrokerResponse, SdkError> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(HttpBrokerResponse {
-                    status: 200,
-                    headers: BTreeMap::new(),
-                    body: b"ok".to_vec(),
-                    final_url: req.url,
-                    redirect_count: 0,
-                })
-            }
-        }
-
-        let broker = StubBroker {
-            calls: AtomicUsize::new(0),
-        };
-        let req = HttpBrokerRequest {
-            method: "GET".to_owned(),
-            url: "https://api.example.com/search".to_owned(),
-            headers: BTreeMap::new(),
-            body: Vec::new(),
-            secret_handle: None,
-            credential_header: None,
-            credential_prefix: None,
-            credential_scope: None,
-            redirect_policy: RedirectPolicy::DenyAll,
-            timeout_ms: 5_000,
-            lease_epoch: LeaseEpoch::initial(),
-            policy_epoch: PolicyEpoch::initial(),
-            capability_epoch: CapabilityEpoch::initial(),
-        };
-
-        let pinned: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
-        for addrs in [&[pinned][..], &[]] {
-            assert!(matches!(
-                broker.execute_http_pinned(req.clone(), addrs).await,
-                Err(SdkError::CapabilityDenied(_))
-            ));
-        }
-        assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
     }
 }
